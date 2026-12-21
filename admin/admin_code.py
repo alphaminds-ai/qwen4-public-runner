@@ -55,7 +55,7 @@ POLICY_SCHEMA=[
  ('quality.lab_redirect_message','Quality / Contract','Lab redirect message','text',None,1000,False,'Must keep teaching the lab equivalent.'),
 ]
 for _f in PROFILE_FILES:
- POLICY_SCHEMA.append((f'quality.profile_enabled.{_f[:-3]}','Quality / Contract',f'Inject {_f} into public prompt','bool',None,None,False,'Off removes this file from the public prompt.'))
+ POLICY_SCHEMA.append((f'quality.profile_enabled.{_f[:-3]}','Quality / Contract',f'Inject {_f} into prompt','bool',None,None,False,'Off removes this file from public chat and from the PentAGI subset (AGENTS/SKILL/CURRICULUM).'))
 def _default_policy():
  return {
   'operations':{'public_enabled':True,'maintenance_message':'Qwen is paused for maintenance. Please try again later.','pentagi_enabled':True,'search_enabled_public':True,'search_enabled_pentagi':True,'queue_public_max':PUBLIC_Q_MAX,'queue_pentagi_max':Q_MAX,'reasoning_public':CHAT_REASONING,'reasoning_deep':1024,'reasoning_pentagi':PRIVATE_REASONING,'answer_cap_public':640,'answer_cap_deep':1024,'search_source_limit':5,'source_text_chars_public':1200,'source_text_chars_pentagi':3500},

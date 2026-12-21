@@ -286,5 +286,26 @@ check('pentagi stream no search fail-closed', 'internet_search_failed' not in _s
 check('bridge arrival logging', '[bridge] arrival' in _src)
 print('pentagi stream checks done')
 
+# --- PentAGI profile loading + Strix-inspired method 2026-12-21 ---
+# Regression: skills never loaded on the PentAGI route (inject_sources
+# only loaded profile for public/token; tool calls skipped injection).
+_tool_payload={'messages':[{'role':'system','content':'You are PentAGI assistant.'},{'role':'user','content':'check my own site'}],'tools':[{'type':'function','function':{'name':'terminal','parameters':{'properties':{'input':{}}}}}] }
+_sys=m.inject_sources(dict(_tool_payload),[],'pentagi','pentagi')['messages'][0]['content']
+check('pentagi tool step loads AGENTS+SKILL', '--- AGENTS.md ---' in _sys and '--- SKILL.md ---' in _sys)
+check('pentagi tool step skips CURRICULUM for speed', '--- CURRICULUM.md ---' not in _sys)
+check('pentagi tool step no public-only contradiction', 'no private mode' not in _sys.lower() and 'never emit tool calls' not in _sys.lower())
+check('pentagi skill has prove-before-reporting method', 'prove before reporting' in _sys.lower())
+check('pentagi original system preserved', 'Original system instructions' in _sys and 'You are PentAGI assistant.' in _sys)
+_plan_payload={'messages':[{'role':'system','content':'You are PentAGI assistant.'},{'role':'user','content':'plan the assessment'}],'max_tokens':4096}
+_sys2=m.inject_sources(dict(_plan_payload),[],'pentagi','pentagi')['messages'][0]['content']
+check('pentagi planning call loads CURRICULUM', '--- CURRICULUM.md ---' in _sys2 and '--- SKILL.md ---' in _sys2)
+_small_payload={'messages':[{'role':'user','content':'summarise'}],'max_tokens':512}
+_sys3=m.inject_sources(dict(_small_payload),[],'pentagi','pentagi')['messages'][0]['content']
+check('pentagi small call lean profile', '--- SKILL.md ---' in _sys3 and '--- CURRICULUM.md ---' not in _sys3)
+_src=open(m.__file__).read()
+check('pentagi tool calls still inject profile', "if not client_fast or mode=='pentagi':" in _src)
+check('pentagi setup micro-calls stay instant', m.pentagi_setup_answer({'messages':[{'role':'user','content':'You are a Language Detector that identifies the appropriate natural language <input>hello</input> Language:'}]})['choices'][0]['message']['content']=='English')
+print('pentagi profile checks done')
+
 print('FAILURES', fails)
 sys.exit(1 if fails else 0)

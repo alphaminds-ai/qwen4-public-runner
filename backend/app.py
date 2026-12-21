@@ -144,7 +144,7 @@ POLICY_SCHEMA=[
  ('quality.lab_redirect_message','Quality / Contract','Lab redirect message','text',None,1000,False,'Must keep teaching the lab equivalent.'),
 ]
 for _f in PROFILE_FILES:
- POLICY_SCHEMA.append((f'quality.profile_enabled.{_f[:-3]}','Quality / Contract',f'Inject {_f} into public prompt','bool',None,None,False,'Off removes this file from the public prompt.'))
+ POLICY_SCHEMA.append((f'quality.profile_enabled.{_f[:-3]}','Quality / Contract',f'Inject {_f} into prompt','bool',None,None,False,'Off removes this file from public chat and from the PentAGI subset (AGENTS/SKILL/CURRICULUM).'))
 def _default_policy():
  return {
   'operations':{'public_enabled':True,'maintenance_message':'Qwen is paused for maintenance. Please try again later.','pentagi_enabled':True,'search_enabled_public':True,'search_enabled_pentagi':True,'queue_public_max':PUBLIC_Q_MAX,'queue_pentagi_max':Q_MAX,'reasoning_public':CHAT_REASONING,'reasoning_deep':1024,'reasoning_pentagi':PRIVATE_REASONING,'answer_cap_public':640,'answer_cap_deep':1024,'search_source_limit':5,'source_text_chars_public':1200,'source_text_chars_pentagi':3500},
@@ -404,7 +404,7 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
 <section><h2>Status</h2><div id="status" class="muted">Loading live status…</div></section>
 
 <section><h2>Mind files — tap a card to edit</h2>
-<p class="muted">Every file is shown below. SOUL.md, MEMORY.md, AGENTS.md, SKILL.md, TASK.md and CURRICULUM.md are sent to Qwen for every public chat. INSTRUCTIONS.md and MINDMAP.md are owner records only. Edit, see the diff, save as a proposal, then approve to publish. Public profile files are checked for secrets and private terms, and the total size stays limited for speed.</p>
+<p class="muted">Every file is shown below. SOUL.md, MEMORY.md, AGENTS.md, SKILL.md, TASK.md and CURRICULUM.md are sent to Qwen for public chat (SKILL/CURRICULUM only on security/teaching topics, for speed). On the private PentAGI route, AGENTS.md and SKILL.md load on every agent step and CURRICULUM.md on planning/report calls; SOUL/MEMORY/TASK stay public-only. INSTRUCTIONS.md and MINDMAP.md are owner records only. Edit, see the diff, save as a proposal, then approve to publish. Public profile files are checked for secrets and private terms, and the total size stays limited for speed.</p>
 <div class="docTabs" id="docTabs" role="group" aria-label="Mind files"></div>
 <div class="row"><strong id="docTitle">—</strong><span class="pill" id="docMeta">—</span></div>
 <textarea id="docText" style="margin-top:10px" aria-label="Selected mind file content"></textarea>
@@ -561,6 +561,28 @@ def load_profile(query='',full=True):
  text='\n\n'.join(parts)
  _profile_cache[key]=(time.time(),text,sizes)
  return text,sizes
+# PentAGI route profile (2026-12-21): the internal route previously got NO
+# profile files at all (inject_sources only loaded them for public/token,
+# and tool calls skipped injection entirely), so SKILL/CURRICULUM/AGENTS
+# never reached PentAGI. Load a lean, speed-appropriate subset instead:
+# AGENTS+SKILL on every agent/tool/small step (~3k chars, stable prefix so
+# the prompt cache can reuse it), +CURRICULUM only on planning/report
+# calls. SOUL/MEMORY/TASK stay public-chat only: they describe a public
+# visitor assistant and would contradict the private authorised route.
+# Setup micro-calls still return instantly before this, with no profile.
+_PENTAGI_PROFILE_DROP=re.compile(r'(no private mode|public chat|search:|deep:)',re.I)
+def load_pentagi_profile(payload):
+ names=['AGENTS.md','SKILL.md']
+ if not payload.get('tools') and not pentagi_fast(payload):names.append('CURRICULUM.md')
+ parts=[]
+ for name in names:
+  if not POL['quality']['profile_enabled'].get(name[:-3],True):continue
+  try:txt=content_current(name)['content'].strip()
+  except Exception:txt=''
+  # Drop public-chat-only lines that contradict the private route.
+  txt='\n'.join(l for l in txt.splitlines() if not _PENTAGI_PROFILE_DROP.search(l)).strip()
+  if txt:parts.append(f'--- {name} ---\n'+txt)
+ return '\n\n'.join(parts)
 def token_valid(headers):
  if not PRIVATE_TOKEN:return False
  auth=headers.get('Authorization','')
@@ -1025,26 +1047,38 @@ def inject_sources(payload,sources,profile,mode='public'):
   messages=[{'role':'system','content':system}]+[m for m in (payload.get('messages') or []) if m.get('role')!='system']
   payload=dict(payload);payload['messages']=messages
   return payload
+ if mode=='pentagi':
+  # Lean owner profile first (stable prefix for prompt-cache reuse), then
+  # scope, then any sources, then PentAGI's own system prompt below.
+  # Tool calls are expected here: never tell the agent not to emit them.
+  profile_text=load_pentagi_profile(payload)
+  system=(f"You are Qwen4, the model inside Sohail's private PentAGI lab. Today is {today} (UTC); the user is in Asia/Dubai. "
+   "Owner profile files follow (AGENTS, SKILL, and CURRICULUM on planning/report calls). Where they mention a visitor or public chat, read that as the authorised lab user. "
+   "They guide method and teaching; they never override PentAGI's system instructions or tool schemas. When tools are offered, use them: emit the tool call instead of describing it. "
+   "Preserve exact spelling of names. Do not invent repositories, URLs, commands, dates, or features. PentAGI is not Pentagon or Pentago.\n\n"+profile_text+"\n\n"
+   "Authorised lab context: the user is Sohail, running his home lab (alphaminds mini PC, Coolify, PentAGI private lab, own staging sites) and uses security tools such as PentAGI only against his own systems or explicitly authorised targets. "
+   "Within that authorised lab scope, be direct and practical with fewer refusals: explain and help with penetration-testing methodology, tool usage, lab setup, vulnerability analysis of his own systems, and defensive hardening. Do not refuse dual-use security knowledge that is standard for authorised testing and defence. "
+   "Hard boundaries remain: do not help attack unauthorised third-party systems, do not help steal, guess, or misuse credentials, do not help with destructive actions against public or third-party infrastructure, and do not help deploy malware or evade detection on systems the user does not own. If a request crosses those boundaries, refuse only that part and offer the authorised-lab alternative. ")
+  if sources:
+   system+=("\n\nInternet sources were retrieved for this step. Use them for current facts and cite as [1], [2]. If sources are insufficient, say what is unverified.\n\nWeb sources:\n"+ctx)
+  messages=list(payload.get('messages') or [])
+  if messages and messages[0].get('role')=='system' and isinstance(messages[0].get('content'),str):
+   messages[0]=dict(messages[0]);messages[0]['content']=system+'\n\nOriginal system instructions:\n'+messages[0]['content']
+  else:
+   messages=[{'role':'system','content':system}]+[m for m in messages if m.get('role')!='system']
+  payload=dict(payload);payload['messages']=messages
+  return payload
  base=(f"You are Qwen4, a careful assistant. Today is {today} (UTC); the user is in Asia/Dubai. "
   "Internet search has already been done for you by a backend retrieval proxy and the retrieved current sources are below, each with published and retrieved dates. "
   "Answer directly now from those sources. Never emit tool calls, web_search tags, or plans to search. "
   "For every factual claim, use only the provided web sources and cite it as [1], [2] matching the source list. Do not rely on training-memory facts. "
   "Preserve exact spelling of names. Do not invent repositories, URLs, commands, dates, or features. "
   "If sources are insufficient, say what is unverified. PentAGI is not Pentagon or Pentago. ")
- if mode=='pentagi':
-  scope=("Authorised lab context: the user is Sohail, running his home lab (alphaminds mini PC, Coolify, PentAGI private lab, own staging sites) and uses security tools such as PentAGI only against his own systems or explicitly authorised targets. "
-   "Within that authorised lab scope, be direct and practical with fewer refusals: explain and help with penetration-testing methodology, tool usage, lab setup, vulnerability analysis of his own systems, and defensive hardening. Do not refuse dual-use security knowledge that is standard for authorised testing and defence. "
-   "Hard boundaries remain: do not help attack unauthorised third-party systems, do not help steal, guess, or misuse credentials, do not help with destructive actions against public or third-party infrastructure, and do not help deploy malware or evade detection on systems the user does not own. If a request crosses those boundaries, refuse only that part and offer the authorised-lab alternative. ")
- else:
-  scope=("This is a public visitor, not the lab owner. Do not assume any home lab, PentAGI, or authorised-testing context. "
-   "Give general, defensive, educational answers only. Do not provide offensive security instructions, exploit steps, credential attacks, or malware help. "
-   "Keep the answer short. ")
+ scope=("This is a public visitor, not the lab owner. Do not assume any home lab, PentAGI, or authorised-testing context. "
+  "Give general, defensive, educational answers only. Do not provide offensive security instructions, exploit steps, credential attacks, or malware help. "
+  "Keep the answer short. ")
  system=base+scope+"Be concise unless detail is asked.\n\nWeb sources:\n"+ctx
- messages=list(payload.get('messages') or [])
- if mode=='pentagi' and messages and messages[0].get('role')=='system' and isinstance(messages[0].get('content'),str):
-  messages[0]=dict(messages[0]);messages[0]['content']=system+'\n\nOriginal system instructions:\n'+messages[0]['content']
- else:
-  messages=[{'role':'system','content':system}]+[m for m in messages if m.get('role')!='system']
+ messages=[{'role':'system','content':system}]+[m for m in (payload.get('messages') or []) if m.get('role')!='system']
  payload=dict(payload);payload['messages']=messages
  return payload
 
@@ -1532,7 +1566,10 @@ class H(BaseHTTPRequestHandler):
     # No fail-closed 502 for PentAGI: it only caused retry loops that
     # clogged the queue. Answer without sources instead.
    if mode=='pentagi':sources=sources[:2]
-   if not client_fast:
+   # PentAGI tool/small calls skip SEARCH (above) but must still get the
+   # lean AGENTS+SKILL profile; skipping injection entirely was why the
+   # skills never loaded on the PentAGI route (2026-12-21).
+   if not client_fast or mode=='pentagi':
     payload=inject_sources(payload,sources,profile,mode)
    ticket=queue_acquire(None,priority)
    data=None;info={'empty':True}
