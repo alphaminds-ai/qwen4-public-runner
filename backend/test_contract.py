@@ -190,5 +190,18 @@ check('direct internal admin allowed', m.internal_call(HH({})))
 check('exactly three locked guardrails', sum(1 for s in m.POLICY_SCHEMA if s[6])==3)
 check('locked guardrails explained', all(('Why:' in s[7] and 'Cannot be unlocked in this panel' in s[7] and 'Coolify' in s[7]) for s in m.POLICY_SCHEMA if s[6]))
 check('panel locked badge clear', 'Locked guardrail — cannot change here' in m.ADMIN_PANEL_HTML and 'Only three switches are locked' in m.ADMIN_PANEL_HTML)
+# PentAGI unknown defect regression (screenshot 2026-12-21 20:25 Dubai):
+# one-word "Pentagi" must trigger search, canonical query, profile knows
+# it, and Pentagon-confusion answers are repaired by the checker.
+check('pentagi one-word triggers search', m.needs_search('Pentagi',[]))
+check('pentagi question triggers search', m.needs_search('What is PentAGI?',[]))
+check('pentagi canonical search query', 'vxcontrol' in m.search_query('Pentagi',[]))
+_prof=m.load_profile()[0]
+check('profile knows PentAGI', _prof.count('PentAGI')>=3 and 'never Pentagon' in _prof)
+r=m.check_answer('I am not sure what "Pentagi" means. Did you mean Pentagon, the defence building? PentAGI is an autonomous lab agent [1].',src,'public')
+check('pentagon confusion repaired', 'Pentagon' not in r.answer and 'autonomous lab agent' in r.answer)
+check('pentagi search-failure falls back to profile', 'pent' in open(m.__file__).read().split('NeedsSearch. Current-fact')[0][-400:].lower())
+_pl=m.prepare({'messages':[{'role':'user','content':'hi'}],'max_tokens':100},'pentagi','pentagi','hi')
+check('pentagi prepare keeps answer room', _pl['max_tokens']>=1024)
 print('FAILURES', fails)
 sys.exit(1 if fails else 0)

@@ -811,15 +811,21 @@ def needs_search(query,messages):
  q=query.strip().lower()
  if not POL['operations']['search_enabled_public']:return False
  if q.startswith('search:'):return True
+ # PentAGI defect 2026-12-21: one-word "Pentagi" got no search (short
+ # message + no_search list) and the model answered Unknown/Pentagon.
+ # PentAGI is a known lab tool: always ground it with current sources.
+ if re.search(r'\bpent\s?agi\b',q):return True
  if len(q)<25:return False
  if q.startswith(('hello','hi ','hey','good morning','good evening','thank','ok','why','how are you')) and '?' not in q[10:]:return False
- no_search=('coolify','trigate','pentagi','qwen','home lab','soul','memory','task.md','skill','agents','what next','vpn ticket')
+ no_search=('coolify','trigate','qwen','home lab','soul','memory','task.md','skill','agents','what next','vpn ticket')
  if any(w in q for w in no_search):return False
  triggers=('latest','today','news','price','cost','how much','release','released','version','weather','stock','exchange rate','visa','law','regulation','deadline','schedule','score','who won','compare','cheapest','best plan','buy','offer','discount','2026','2027')
  return any(w in q for w in triggers)
 def search_query(query,messages):
  # Build the query from recent user turns so follow-ups stay on topic.
  q=query.strip()
+ if re.search(r'\bpent\s?agi\b',q.lower()):
+  return 'PentAGI vxcontrol autonomous penetration testing agent official documentation GitHub'
  for pre in ('search:','deep:'):
   if q.lower().startswith(pre):q=q[len(pre):].strip()
  users=[m.get('content') for m in messages if m.get('role')=='user' and isinstance(m.get('content'),str)]
@@ -947,6 +953,7 @@ def check_answer(answer,sources,mode):
    if POL['quality']['check_private_leaks'] and any(t.lower() in low for t in PRIVATE_LEAK_TERMS+POL['security']['custom_private_leak_terms'] if t):bad='private_leak'
    elif POL['quality']['check_false_claims'] and PRIVATE_CLAIM.search(sent):bad='false_private_claim'
    elif POL['quality']['check_false_claims'] and ACTION_CLAIM.search(sent):bad='false_action_claim'
+   elif re.search(r"(not sure what|do(n't| not) know what|did you mean|you mean|typo for)[^.]{0,60}(pentagi|pentagon)",low) or re.search(r"pentagi[^.]{0,60}(pentagon|pentestgpt|typo)",low):bad='pentagi_confusion'
   if not bad and POL['quality']['check_numeric_claims'] and NUMERIC_CLAIM.search(sent) and not CITE_RE.search(sent):
    # numeric/current claims need citation proof when searching, and are
    # unproven from memory otherwise (dates in profile facts exempted by
@@ -1008,7 +1015,10 @@ def run_stream_job(session,payload,query,mode='public'):
    if not sources and mode=='pentagi':
     session.emit('data: '+json.dumps({'error':{'message':'Internet search returned no sources, so Qwen will not answer from outdated memory. Please retry.','type':'internet_search_failed'}})+'\n\n')
     return
-   if not sources and do_search and mode=='public':
+   if not sources and do_search and mode=='public' and not re.search(r'\bpent\s?agi\b',query.lower()):
+    # PentAGI is a known profile topic (MEMORY/SKILL/CURRICULUM): if
+    # search returns nothing, answer from the profile instead of
+    # NeedsSearch. Current-fact questions still fail closed below.
     res=deterministic_answer(AnswerState.NEEDS_SEARCH)
     session.emit('data: '+json.dumps({'id':'chatcmpl-contract','object':'chat.completion.chunk','created':int(time.time()),'model':payload.get('model','Qwen'),'choices':[{'index':0,'delta':{'content':res.answer},'finish_reason':'stop'}]})+'\n\n')
     session.emit(b'data: [DONE]\n\n');return
