@@ -273,5 +273,18 @@ check('perf: pentagi tool budget capped 256', _tp['thinking_budget_tokens']<=256
 check('perf: parallel search fetch', 'ThreadPoolExecutor' in open(m.__file__).read())
 print('perf checks done')
 
+# --- PentAGI stream empty-response fix 2026-12-21 21:05 ---
+_d,_i=m.normalize_agent_response({'choices':[{'message':{'role':'assistant','content':'<tool_call>{"name":"terminal","arguments":{"input":"curl -I https://techxchange.dev/"}}</tool_call>'},'finish_reason':'stop'}]},{'tools':_tools},[],'pentagi')
+check('text tool_call parsed to tool_calls', not _i['empty'] and _d['choices'][0]['finish_reason']=='tool_calls' and _d['choices'][0]['message']['tool_calls'][0]['function']['name']=='terminal')
+_sse=m.sse_completion_bytes(_d).decode()
+check('sse wrap preserves tool call', '"tool_calls"' in _sse and 'terminal' in _sse and _sse.rstrip().endswith('data: [DONE]'))
+_sse=m.sse_completion_bytes({'id':'x','model':'Qwen','choices':[{'message':{'role':'assistant','content':'hello'},'finish_reason':'stop'}]}).decode()
+check('sse wrap preserves content', 'hello' in _sse and '"finish_reason": "stop"' in _sse)
+_src=open(m.__file__).read()
+check('pentagi stream rerouted normalised', 'want_stream' in _src and "payload['stream']=False" in _src)
+check('pentagi stream no search fail-closed', 'internet_search_failed' not in _src)
+check('bridge arrival logging', '[bridge] arrival' in _src)
+print('pentagi stream checks done')
+
 print('FAILURES', fails)
 sys.exit(1 if fails else 0)

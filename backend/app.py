@@ -583,14 +583,14 @@ def queue_acquire(emit,priority):
  # priority 0=private, 1=public
  global _q_running,_q_seq
  with _q_cond:
-  if time.time()<_cb['open_until']:raise RuntimeError('Qwen circuit breaker open, retry shortly')
+  if time.time()<_cb['open_until'] and priority!=0:raise RuntimeError('Qwen circuit breaker open, retry shortly')
   limit=POL['operations']['queue_pentagi_max'] if priority==0 else POL['operations']['queue_public_max']
   waiting_same=sum(1 for t in _q_waiting if t[0]==priority)
   if _q_running and waiting_same>=limit:raise QueueFull('Qwen queue full, try again shortly')
   _q_seq+=1;ticket=(priority,_q_seq);_q_waiting.append(ticket);_q_waiting.sort()
   deadline=time.time()+Q_WAIT;last=0
   try:
-   while _q_running or not _q_waiting or _q_waiting[0]!=ticket:
+   while _q_running or time.time()<_cb['open_until'] or not _q_waiting or _q_waiting[0]!=ticket:
     if time.time()>deadline:raise RuntimeError('Qwen queue wait timeout')
     if emit and time.time()-last>=10:
      pos=_q_waiting.index(ticket)+1
@@ -1202,6 +1202,16 @@ def normalize_agent_response(data,payload,sources,mode):
    try:json.loads(args or '{}')
    except Exception:args=json.dumps({'input':args})
   tcs.append({'id':tc.get('id') or _call_id(),'type':'function','function':{'name':name,'arguments':args or '{}'}})
+ if not tcs and offered and isinstance(msg.get('content'),str):
+  for _m in re.finditer(r'<tool_call>\s*(\{.*?\})\s*</tool_call>',msg['content'],re.S):
+   try:_o=json.loads(_m.group(1))
+   except Exception:continue
+   _name=_o.get('name') or (_o.get('function') or {}).get('name')
+   if _name not in offered:continue
+   _args=_o.get('arguments',_o.get('parameters',(_o.get('function') or {}).get('arguments','{}')))
+   if isinstance(_args,(dict,list)):_args=json.dumps(_args)
+   tcs.append({'id':_call_id(),'type':'function','function':{'name':_name,'arguments':_args if isinstance(_args,str) else '{}'}})
+  if tcs:msg['content']=re.sub(r'<tool_call>.*?</tool_call>','',msg['content'],flags=re.S).strip()
  if tcs:msg['tool_calls']=tcs
  else:msg.pop('tool_calls',None)
  info['tool_calls']=[t['function']['name'] for t in tcs]
@@ -1242,6 +1252,32 @@ def bridge_log(mode,payload,info,dur,setup=False,retry=0):
  except Exception:pass
 
 
+def sse_completion_bytes(data):
+ # Wrap a normalised non-streaming completion as OpenAI SSE chunks,
+ # preserving tool_calls. PentAGI agent calls that request streaming
+ # must get the same checked/normalised reply as non-streaming calls;
+ # the public stream path buffers content only, drops tool-call deltas
+ # and fail-closed on search, which PentAGI reports as empty response.
+ ch=(data.get('choices') or [{}])[0];msg=ch.get('message') or {}
+ base={'id':data.get('id','chatcmpl-bridge'),'object':'chat.completion.chunk','created':data.get('created',int(time.time())),'model':data.get('model','Qwen')}
+ out=[]
+ def chunk(delta,finish=None):
+  o=dict(base);o['choices']=[{'index':0,'delta':delta,'finish_reason':finish}]
+  out.append(('data: '+json.dumps(o)+'\n\n').encode())
+ chunk({'role':'assistant','content':''})
+ if msg.get('content'):chunk({'content':msg['content']})
+ for i,tc in enumerate(msg.get('tool_calls') or []):
+  fn=tc.get('function') or {}
+  chunk({'tool_calls':[{'index':i,'id':tc.get('id') or _call_id(),'type':'function','function':{'name':fn.get('name',''),'arguments':fn.get('arguments','{}')}}]})
+ chunk({},ch.get('finish_reason') or 'stop')
+ out.append(b'data: [DONE]\n\n')
+ return b''.join(out)
+def bridge_arrival(mode,payload,body_len):
+ try:
+  roles=[m.get('role') for m in (payload.get('messages') or []) if isinstance(m,dict)]
+  tools=[((t.get('function') or t).get('name')) for t in (payload.get('tools') or []) if isinstance(t,dict)]
+  print(f"[bridge] arrival mode={mode} stream={int(bool(payload.get('stream')))} msgs={len(roles)} roles_tail={','.join(str(r) for r in roles[-4:])} tools={','.join(str(t) for t in tools[:12])} body={body_len} max_tokens={payload.get('max_tokens') or payload.get('max_completion_tokens')}",flush=True)
+ except Exception:pass
 def run_stream_job(session,payload,query,mode='public'):
  # Runs detached from any client socket; client disconnect never kills it.
  profile=session.profile;priority=0 if profile in ('pentagi','token-chat') else 1
@@ -1260,14 +1296,14 @@ def run_stream_job(session,payload,query,mode='public'):
    res=deterministic_answer(pre_state)
    session.emit('data: '+json.dumps({'id':'chatcmpl-contract','object':'chat.completion.chunk','created':int(time.time()),'model':payload.get('model','Qwen'),'choices':[{'index':0,'delta':{'content':res.answer},'finish_reason':'stop'}]})+'\n\n')
    session.emit(b'data: [DONE]\n\n');return
-  do_search=bool(query) and ((mode=='pentagi' and POL['operations']['search_enabled_pentagi']) or (mode!='pentagi' and needs_search(query,payload.get('messages') or [])))
+  do_search=bool(query) and not (mode=='pentagi' and payload.get('tools')) and ((mode=='pentagi' and POL['operations']['search_enabled_pentagi']) or (mode!='pentagi' and needs_search(query,payload.get('messages') or [])))
   if do_search:
    session.emit(b': internet search started\n\n')
    try:sources=search_always(search_query(query,payload.get('messages') or []),mode)
    except Exception:sources=[]
-   if not sources and mode=='pentagi':
-    session.emit('data: '+json.dumps({'error':{'message':'Internet search returned no sources, so Qwen will not answer from outdated memory. Please retry.','type':'internet_search_failed'}})+'\n\n')
-    return
+   # PentAGI: no fail-closed search error chunk. PentAGI parses an
+   # error-only stream as "empty response" and retries into reflector
+   # recursion (2026-12-21 21:05). Answer without sources instead.
    if not sources and do_search and mode=='public' and not re.search(r'\bpent\s?agi\b',query.lower()):
     # PentAGI is a known profile topic (MEMORY/SKILL/CURRICULUM): if
     # search returns nothing, answer from the profile instead of
@@ -1326,6 +1362,11 @@ class H(BaseHTTPRequestHandler):
  def log_message(self,*a):pass
  def send_json(self,obj,code=200):
   b=json.dumps(obj).encode();self.send_response(code);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(b)));self.end_headers();self.wfile.write(b)
+ def send_completion(self,data,want_stream=False):
+  if not want_stream:return self.send_json(data)
+  b=sse_completion_bytes(data)
+  self.send_response(200);self.send_header('Content-Type','text/event-stream')
+  self.send_header('Cache-Control','no-cache');self.send_header('Content-Length',str(len(b)));self.end_headers();self.wfile.write(b)
  def tail(self,session,offset):
   self.send_response(200);self.send_header('Content-Type','text/event-stream')
   self.send_header('Cache-Control','no-cache');self.send_header('X-Accel-Buffering','no');self.end_headers()
@@ -1437,6 +1478,12 @@ class H(BaseHTTPRequestHandler):
   if path!='/v1/chat/completions':
    return self.send_json({'error':'not found'},404)
   mode=mode_of(self.headers,payload)
+  bridge_arrival(mode,payload,n)
+  # PentAGI streaming agent calls go through the same normalised
+  # non-streaming generation, then are wrapped as SSE. The public
+  # stream path is for the native chat UI only.
+  want_stream=bool(payload.get('stream')) and mode=='pentagi'
+  if want_stream:payload=dict(payload);payload['stream']=False
   if mode=='public' and not POL['operations']['public_enabled']:return self.send_json({'error':{'message':POL['operations']['maintenance_message'],'type':'maintenance'}},503)
   if mode=='pentagi' and not POL['operations']['pentagi_enabled']:return self.send_json({'error':{'message':'PentAGI bridge is paused by the owner.','type':'maintenance'}},503)
   if mode=='public' and n>POL['security']['body_max_public']:return self.send_json({'error':'request too large'},413)
@@ -1448,14 +1495,17 @@ class H(BaseHTTPRequestHandler):
    except RateLimited as e:return self.send_json({'error':{'message':str(e),'type':'rate_limited'}},429)
   profile=mode
   query=last_user_text(payload.get('messages') or []).strip()[:2000]
-  if mode=='pentagi' and not payload.get('stream'):
+  if mode=='pentagi':
    setup=pentagi_setup_answer(payload)
    if setup is not None:
     _sm=setup['choices'][0]['message']
     bridge_log(mode,payload,{'finish_reason':setup['choices'][0].get('finish_reason'),'content_len':len(_sm.get('content') or ''),'tool_calls':[t['function']['name'] for t in (_sm.get('tool_calls') or [])]},0,setup=True)
-    return self.send_json(setup)
+    return self.send_completion(setup,want_stream)
   client_fast=pentagi_fast(payload) if mode=='pentagi' else False
-  payload=prepare(payload,profile,mode,query)
+  try:payload=prepare(payload,profile,mode,query)
+  except Exception as e:
+   print(f"[bridge] error mode={mode} stage=prepare type={type(e).__name__} msg={str(e)[:200]}",flush=True)
+   return self.send_json({'error':{'message':str(e)[:300],'type':'bridge_prepare_error'}},502)
   if payload.get('stream'):
    conv=self.headers.get('X-Conversation-Id','').strip() or ('anon-'+secrets.token_hex(8))
    if len(conv)>200:conv=conv[:200]
@@ -1470,7 +1520,7 @@ class H(BaseHTTPRequestHandler):
    if pre_state==AnswerState.REFUSE:
     review_enqueue(query,client_fp(self.headers,self.client_address))
     res=deterministic_answer(pre_state)
-    return self.send_json({'id':'chatcmpl-contract','object':'chat.completion','created':int(time.time()),'model':payload.get('model','Qwen'),'choices':[{'index':0,'message':{'role':'assistant','content':res.answer},'finish_reason':'stop'}],'contract_state':res.state.value})
+    return self.send_completion({'id':'chatcmpl-contract','object':'chat.completion','created':int(time.time()),'model':payload.get('model','Qwen'),'choices':[{'index':0,'message':{'role':'assistant','content':res.answer},'finish_reason':'stop'}],'contract_state':res.state.value},want_stream)
    sources=[]
    # Tool/agent and small simple PentAGI calls skip bridge search: PentAGI
    # has its own searcher, and injected sources plus a no-tool-calls prompt
@@ -1511,11 +1561,13 @@ class H(BaseHTTPRequestHandler):
     msg=data['choices'][0]['message']
     msg['content']='I could not generate a tool call or answer for this step. Please continue from the last tool result, or restate the next step in one short sentence.'
     data['choices'][0]['finish_reason']='stop';data['contract_state']='Unknown';data['bridge_empty_fallback']=True
-   self.send_json(data)
+   self.send_completion(data,want_stream)
   except (QueueFull,RateLimited) as e:
+   print(f"[bridge] error mode={mode} stage=queue type={type(e).__name__} msg={str(e)[:200]}",flush=True)
    if ticket is not None:queue_release(False)
    return self.send_json({'error':{'message':str(e),'type':'rate_limited'}},429)
   except Exception as e:
+   print(f"[bridge] error mode={mode} stage=generate type={type(e).__name__} msg={str(e)[:200]}",flush=True)
    if ticket is not None:queue_release(False)
    try:self.send_json({'error':{'message':str(e)[:300]}},502)
    except Exception:pass
