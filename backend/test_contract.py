@@ -203,5 +203,20 @@ check('pentagon confusion repaired', 'Pentagon' not in r.answer and 'autonomous 
 check('pentagi search-failure falls back to profile', 'pent' in open(m.__file__).read().split('NeedsSearch. Current-fact')[0][-400:].lower())
 _pl=m.prepare({'messages':[{'role':'user','content':'hi'}],'max_tokens':100},'pentagi','pentagi','hi')
 check('pentagi prepare keeps answer room', _pl['max_tokens']>=1024)
+# Stream sessions survive redeploy/restart (owner screenshot 2026-12-21
+# 20:42 "session is gone"): persisted buffer replays after memory wipe,
+# interrupted session closes gracefully, owner check still applies.
+_rs=m.Session('restart::done','public','fp-owner');m.session_put(_rs)
+_rs.emit('data: {"choices":[{"delta":{"content":"hello"}}]}\n\n');_rs.emit(b'data: [DONE]\n\n');_rs.finish()
+with m._sessions_lock:m._sessions.pop('restart::done',None)  # simulate restart
+_got=m.session_get('restart::done','fp-owner')
+check('finished session replays after restart', _got is not None and _got.done and b'hello' in bytes(_got.buf) and b'[DONE]' in bytes(_got.buf))
+check('restored session owner check', m.session_get('restart::done','fp-other') is None)
+_ri=m.Session('restart::cut','public','fp-owner');m.session_put(_ri)
+_ri.emit('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n')  # no finish: redeploy kills it
+with m._sessions_lock:m._sessions.pop('restart::cut',None)
+_got=m.session_get('restart::cut','fp-owner')
+check('interrupted session graceful resume', _got is not None and _got.done and b'partial' in bytes(_got.buf) and b'server restarted' in bytes(_got.buf) and bytes(_got.buf).rstrip().endswith(b'data: [DONE]'))
+check('unknown session still not found', m.session_get('restart::never','fp-owner') is None)
 print('FAILURES', fails)
 sys.exit(1 if fails else 0)

@@ -597,7 +597,22 @@ def queue_release(ok):
 # Detached stream sessions: generation runs in its own thread and every byte
 # (heartbeats included) is buffered, so the native UI can resume with
 # GET /v1/stream?conv_id=...&from=<bytes> after a phone lock/network drop.
+# Sessions are ALSO persisted to the data volume on every emit: a redeploy
+# or container restart must never make the phone show "Stream connection
+# lost and its session is gone" (owner screenshot 2026-12-21 20:42, caused
+# by a redeploy during his chat). After a restart, a finished session
+# replays from disk; an interrupted one is closed gracefully with a plain
+# explanation chunk + [DONE] so the UI resumes instead of erroring.
 _sessions={};_sessions_lock=threading.Lock()
+def _session_table(c):
+ c.execute('CREATE TABLE IF NOT EXISTS stream_sessions(conv_id TEXT PRIMARY KEY,profile TEXT,owner_fp TEXT,buf BLOB,done INTEGER,created REAL,updated REAL)')
+def _session_persist(s):
+ try:
+  with s.cond:buf=bytes(s.buf);done=1 if s.done else 0
+  c=db();_session_table(c)
+  c.execute('INSERT INTO stream_sessions(conv_id,profile,owner_fp,buf,done,created,updated) VALUES(?,?,?,?,?,?,?) ON CONFLICT(conv_id) DO UPDATE SET buf=excluded.buf,done=excluded.done,updated=excluded.updated',
+   (s.conv_id,s.profile,s.owner_fp,buf,done,s.created,time.time()));c.commit();c.close()
+ except Exception:pass # persistence must never break generation
 class Session:
  def __init__(self,conv_id,profile,owner_fp=''):
   self.conv_id=conv_id;self.profile=profile;self.owner_fp=owner_fp;self.buf=bytearray();self.done=False
@@ -607,17 +622,37 @@ class Session:
   with self.cond:
    if len(self.buf)<4194304:self.buf+=b[:4194304-len(self.buf)]
    self.cond.notify_all()
+  _session_persist(self)
  def finish(self):
   with self.cond:self.done=True;self.cond.notify_all()
+  _session_persist(self)
+def _session_restore(conv_id):
+ # Load a persisted session after a restart. An unfinished one was
+ # interrupted by the restart: close it gracefully (explanation + DONE)
+ # at the exact byte offset the phone will resume from.
+ try:
+  c=db();_session_table(c)
+  row=c.execute('SELECT profile,owner_fp,buf,done,created FROM stream_sessions WHERE conv_id=?',(conv_id,)).fetchone();c.close()
+ except Exception:return None
+ if not row:return None
+ s=Session(conv_id,row[0] or 'public',row[1] or '');s.buf=bytearray(row[2] or b'');s.done=bool(row[3]);s.created=row[4] or time.time()
+ if not s.done:
+  if b'[DONE]' not in bytes(s.buf[-64:]):
+   note='\n\nThe server restarted while this answer was being written, so this reply was interrupted. Please send your message again — your chat history is still here.'
+   s.buf+=('data: '+json.dumps({'id':'chatcmpl-restart','object':'chat.completion.chunk','created':int(time.time()),'model':'Qwen','choices':[{'index':0,'delta':{'content':note},'finish_reason':'stop'}]})+'\n\n').encode()
+   s.buf+=b'data: [DONE]\n\n'
+  s.done=True;_session_persist(s)
+ with _sessions_lock:_sessions[conv_id]=s
+ return s
 def session_get(conv_id,owner_fp=None):
  # Exact conversation ID only (no prefix matching). When owner_fp is
  # given, the session is visible only to the client that created it
  # (same forwarded IP + user agent); others get not-found.
- with _sessions_lock:
-  s=_sessions.get(conv_id)
-  if not s:return None
-  if owner_fp is not None and s.owner_fp and not hmac.compare_digest(s.owner_fp,owner_fp):return None
-  return s
+ with _sessions_lock:s=_sessions.get(conv_id)
+ if not s:s=_session_restore(conv_id)
+ if not s:return None
+ if owner_fp is not None and s.owner_fp and not hmac.compare_digest(s.owner_fp,owner_fp):return None
+ return s
 def session_put(s):
  with _sessions_lock:
   # prune finished sessions older than 2h, cap total
@@ -626,6 +661,13 @@ def session_put(s):
   while len(_sessions)>=64:
    old=min(_sessions.values(),key=lambda v:v.created);del _sessions[old.conv_id]
   _sessions[s.conv_id]=s
+ _session_persist(s)
+ try: # same pruning on disk so the volume cannot grow without bound
+  c=db();_session_table(c)
+  c.execute('DELETE FROM stream_sessions WHERE done=1 AND created<?',(now-7200,))
+  c.execute('DELETE FROM stream_sessions WHERE conv_id NOT IN (SELECT conv_id FROM stream_sessions ORDER BY created DESC LIMIT 64)')
+  c.commit();c.close()
+ except Exception:pass
 
 
 def user_id(name,pin,guest):
