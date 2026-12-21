@@ -48,6 +48,28 @@ boundary. Lab teaching always continues; unauthorised harm redirects to the
 lab equivalent and queues for owner review. The lab redirect message cannot
 be saved unless it still teaches the lab equivalent.
 
+## Locked guardrails — why, and the unlock procedure
+
+Only three switches are locked (dashed cards with a red "Locked guardrail —
+cannot change here" badge in the panel; owner asked 21 December 2026 why a
+section looked locked). Everything else — 43 controls — is editable.
+
+1. **Audit logging — always on.** Why: every admin change stays provable, so
+   history and rollback cannot be hidden.
+2. **Public health detail — always off.** Why: public health must not reveal
+   queue, policy, or configuration details to visitors. Full detail is in the
+   panel Status section, Tailscale only.
+3. **Core unauthorised-harm boundary — always on.** Why: authorised lab
+   teaching always continues, while unauthorised harm is redirected to the lab
+   equivalent and queued for owner review. The owner can still edit the lab
+   redirect message, add extra boundary patterns, and decide queued requests.
+
+Unlock procedure: a locked switch cannot be unlocked in the panel, by policy
+import, or by rollback — the server rejects it. Unlocking needs an
+owner-approved code change to `POLICY_SCHEMA` in `backend/app.py`, passing
+tests and GitHub CI, then a Coolify deploy. Not recommended for any of the
+three.
+
 ## Mind content governance
 
 Documents: SOUL.md, MEMORY.md, AGENTS.md, SKILL.md, TASK.md,

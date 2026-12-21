@@ -187,5 +187,8 @@ check('tailnet forwarded admin allowed with token', m.internal_call(HH({'X-Forwa
 check('public forwarded admin blocked', not m.internal_call(HH({'X-Forwarded-For':'8.8.8.8'})))
 check('direct internal admin allowed', m.internal_call(HH({})))
 
+check('exactly three locked guardrails', sum(1 for s in m.POLICY_SCHEMA if s[6])==3)
+check('locked guardrails explained', all(('Why:' in s[7] and 'Cannot be unlocked in this panel' in s[7] and 'Coolify' in s[7]) for s in m.POLICY_SCHEMA if s[6]))
+check('panel locked badge clear', 'Locked guardrail — cannot change here' in m.ADMIN_PANEL_HTML and 'Only three switches are locked' in m.ADMIN_PANEL_HTML)
 print('FAILURES', fails)
 sys.exit(1 if fails else 0)

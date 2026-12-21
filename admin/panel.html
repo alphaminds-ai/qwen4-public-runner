@@ -21,7 +21,7 @@ button.danger{background:var(--card);color:var(--bad);border-color:var(--bad)}
 .track{position:absolute;inset:0;background:var(--border);border-radius:99px;pointer-events:none}
 .track:after{content:"";position:absolute;width:24px;height:24px;border-radius:50%;background:var(--card);top:3px;left:3px;transition:.15s;box-shadow:0 1px 3px #0005}
 .switch input:checked+.track{background:var(--accent)}.switch input:checked+.track:after{left:25px}
-.switch input:disabled{cursor:not-allowed}.locked{opacity:.65}
+.switch input:disabled{cursor:not-allowed}.locked{border-style:dashed}.lockBadge{border-color:var(--bad);color:var(--bad);font-weight:700}
 pre{background:var(--code);border-radius:10px;padding:11px;overflow:auto;white-space:pre-wrap;font-size:13px;max-height:340px}
 table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px solid var(--border);padding:7px;text-align:left;vertical-align:top}
 .pill{display:inline-block;border:1px solid var(--border);border-radius:99px;padding:2px 9px;font-size:13px}
@@ -39,7 +39,7 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
 <button id="connect" hidden>Connect</button>
 <button class="ghost" id="theme" aria-label="Toggle light and dark">Dark</button></header>
 <main>
-<p class="muted" style="margin:0">Private panel. It only works on your Tailscale network; the public route stays hidden (404). Login is off while you test — turn “Admin authentication (login)” back on in Security below to restore the token login. Every change is versioned and audited, and rollback never deletes history. Locked guardrails cannot be switched off: core unauthorised-harm boundary, audit log, and private health detail.</p>
+<p class="muted" style="margin:0">Private panel. It only works on your Tailscale network; the public route stays hidden (404). Login is off while you test — turn “Admin authentication (login)” back on in Security below to restore the token login. Every change is versioned and audited, and rollback never deletes history. Only three switches are locked guardrails (dashed cards below): audit logging always on, public health detail always off, and the core unauthorised-harm boundary always on. Everything else is editable. A locked switch cannot be unlocked in this panel, by import, or by rollback; unlocking needs an owner-approved code change, passing tests and CI, and a Coolify deploy. Each locked card explains why.</p>
 <div id="msg" role="status"></div>
 
 <section><h2>Status</h2><div id="status" class="muted">Loading live status…</div></section>
@@ -56,7 +56,7 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
 <h3>Proposals and versions</h3><div id="docVersions" class="muted">—</div></section>
 
 <section><h2>Policy as code</h2>
-<p class="muted">Toggles and numbers below are the live policy. Change, then Apply. Export copies the policy JSON so you can commit it to Git; Import applies a pasted policy as a new version.</p>
+<p class="muted">Toggles and numbers below are the live policy. Change, then Apply. Dashed cards marked “Locked guardrail — cannot change here” are the only locked items (3 of them); each one says why it is locked and the unlock procedure. All other switches, numbers, and text are yours to change. Export copies the policy JSON so you can commit it to Git; Import applies a pasted policy as a new version.</p>
 <div id="policy"></div>
 <div class="row" style="margin-top:12px"><input id="policyNote" class="grow" placeholder="Note for this change (goes in audit)">
 <button id="applyPolicy">Apply policy</button><button class="ghost" id="exportPolicy">Export JSON</button></div>
@@ -86,7 +86,7 @@ function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;',
 function renderPolicy(){const secs={};schema.forEach(s=>{(secs[s.section]=secs[s.section]||[]).push(s)});
  $('policy').innerHTML=Object.keys(secs).map(sec=>'<h3>'+esc(sec)+'</h3><div class="grid">'+secs[sec].map(s=>{
   const v=getPath(policy,s.path);let ctl='';
-  if(s.type==='bool')ctl='<div class="row"><span class="switch"><input type="checkbox" data-path="'+s.path+'" '+(v?'checked':'')+(s.locked?' disabled':'')+'><span class="track"></span></span><span>'+(v?'On':'Off')+(s.locked?' (locked)':'')+'</span></div>';
+  if(s.type==='bool')ctl='<div class="row"><span class="switch"><input type="checkbox" data-path="'+s.path+'" '+(v?'checked':'')+(s.locked?' disabled':'')+'><span class="track"></span></span><span>'+(v?'On':'Off')+(s.locked?' <span class="pill lockBadge">Locked guardrail — cannot change here</span>':'')+'</span></div>';
   else if(s.type==='int')ctl='<input type="number" data-path="'+s.path+'" value="'+v+'" min="'+s.min+'" max="'+s.max+'">';
   else if(s.type==='list')ctl='<textarea style="min-height:70px" data-path="'+s.path+'" placeholder="One per line">'+esc((v||[]).join('\n'))+'</textarea>';
   else ctl='<textarea style="min-height:64px" data-path="'+s.path+'">'+esc(v)+'</textarea>';

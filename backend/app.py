@@ -118,8 +118,8 @@ POLICY_SCHEMA=[
  ('operations.source_text_chars_public','Operations','Source text chars (public)','int',200,4000,False,'Per-source text injected for public chat.'),
  ('operations.source_text_chars_pentagi','Operations','Source text chars (PentAGI)','int',200,8000,False,'Per-source text injected for PentAGI.'),
  ('security.admin_auth_required','Security','Admin authentication (login)','bool',None,None,False,'On: panel needs the private token. Off while testing: no login, but panel still only works on Tailscale and public route stays 404. Turn this back on to restore login.'),
- ('security.audit_enabled','Security','Audit logging','bool',None,None,True,'Locked. Every admin change is audited.'),
- ('security.health_detail_public','Security','Public health detail','bool',None,None,True,'Locked off. Public health stays minimised.'),
+ ('security.audit_enabled','Security','Audit logging','bool',None,None,True,'Always on — locked guardrail. Why: every admin change stays provable, so history and rollback cannot be hidden. Cannot be unlocked in this panel, by policy import, or by rollback — the server rejects it. Unlock procedure: owner approves a code change to POLICY_SCHEMA in backend/app.py, tests and GitHub CI pass, then deploy through Coolify. Not recommended.'),
+ ('security.health_detail_public','Security','Public health detail','bool',None,None,True,'Always off for the public — locked guardrail. Why: public health must not reveal queue, policy, or configuration details to visitors. Full detail is in Status above, on Tailscale only. Cannot be unlocked in this panel, by policy import, or by rollback — the server rejects it. Unlock procedure: owner approves a code change to POLICY_SCHEMA in backend/app.py, tests and GitHub CI pass, then deploy through Coolify. Not recommended.'),
  ('security.token_auth_enabled','Security','Token key auth for chat','bool',None,None,False,'Prepared switch. Enable only after testing, owner decision.'),
  ('security.review_queue_enabled','Security','Review queue for unauthorised harm','bool',None,None,False,'Queue redirected unauthorised requests for owner review.'),
  ('security.reasoning_visible','Security','Show checked reasoning','bool',None,None,False,'Reasoning is always buffered and checked first.'),
@@ -132,7 +132,7 @@ POLICY_SCHEMA=[
  ('security.history_max_msgs','Security','Public history max messages','int',2,120,False,''),
  ('security.custom_boundary_patterns','Security','Extra boundary patterns (one regex per line)','list',None,50,False,'Added to the locked core boundary. Invalid regex is rejected.'),
  ('security.custom_private_leak_terms','Security','Extra private leak terms (one per line)','list',None,50,False,'Sentences containing these are removed from public answers.'),
- ('quality.boundary_core_enabled','Quality / Contract','Core unauthorised-harm boundary','bool',None,None,True,'Locked. Lab teaching always continues; unauthorised harm redirects to lab.'),
+ ('quality.boundary_core_enabled','Quality / Contract','Core unauthorised-harm boundary','bool',None,None,True,'Always on — locked guardrail. Why: authorised lab teaching always continues, while unauthorised harm is redirected to the lab equivalent and queued for owner review. Switching this off would remove that protection. You can still edit the lab redirect message, add extra boundary patterns in Security, and decide queued requests in the review queue below. Cannot be unlocked in this panel, by policy import, or by rollback — the server rejects it. Unlock procedure: owner approves a code change to POLICY_SCHEMA in backend/app.py, tests and GitHub CI pass, then deploy through Coolify. Not recommended.'),
  ('quality.check_invented_urls','Quality / Contract','Remove invented URLs','bool',None,None,False,''),
  ('quality.check_citation_range','Quality / Contract','Remove out-of-range citations','bool',None,None,False,''),
  ('quality.check_citation_support','Quality / Contract','Citation must support claim','bool',None,None,False,''),
@@ -378,7 +378,7 @@ button.danger{background:var(--card);color:var(--bad);border-color:var(--bad)}
 .track{position:absolute;inset:0;background:var(--border);border-radius:99px;pointer-events:none}
 .track:after{content:"";position:absolute;width:24px;height:24px;border-radius:50%;background:var(--card);top:3px;left:3px;transition:.15s;box-shadow:0 1px 3px #0005}
 .switch input:checked+.track{background:var(--accent)}.switch input:checked+.track:after{left:25px}
-.switch input:disabled{cursor:not-allowed}.locked{opacity:.65}
+.switch input:disabled{cursor:not-allowed}.locked{border-style:dashed}.lockBadge{border-color:var(--bad);color:var(--bad);font-weight:700}
 pre{background:var(--code);border-radius:10px;padding:11px;overflow:auto;white-space:pre-wrap;font-size:13px;max-height:340px}
 table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px solid var(--border);padding:7px;text-align:left;vertical-align:top}
 .pill{display:inline-block;border:1px solid var(--border);border-radius:99px;padding:2px 9px;font-size:13px}
@@ -396,7 +396,7 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
 <button id="connect" hidden>Connect</button>
 <button class="ghost" id="theme" aria-label="Toggle light and dark">Dark</button></header>
 <main>
-<p class="muted" style="margin:0">Private panel. It only works on your Tailscale network; the public route stays hidden (404). Login is off while you test — turn “Admin authentication (login)” back on in Security below to restore the token login. Every change is versioned and audited, and rollback never deletes history. Locked guardrails cannot be switched off: core unauthorised-harm boundary, audit log, and private health detail.</p>
+<p class="muted" style="margin:0">Private panel. It only works on your Tailscale network; the public route stays hidden (404). Login is off while you test — turn “Admin authentication (login)” back on in Security below to restore the token login. Every change is versioned and audited, and rollback never deletes history. Only three switches are locked guardrails (dashed cards below): audit logging always on, public health detail always off, and the core unauthorised-harm boundary always on. Everything else is editable. A locked switch cannot be unlocked in this panel, by import, or by rollback; unlocking needs an owner-approved code change, passing tests and CI, and a Coolify deploy. Each locked card explains why.</p>
 <div id="msg" role="status"></div>
 
 <section><h2>Status</h2><div id="status" class="muted">Loading live status…</div></section>
@@ -413,7 +413,7 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
 <h3>Proposals and versions</h3><div id="docVersions" class="muted">—</div></section>
 
 <section><h2>Policy as code</h2>
-<p class="muted">Toggles and numbers below are the live policy. Change, then Apply. Export copies the policy JSON so you can commit it to Git; Import applies a pasted policy as a new version.</p>
+<p class="muted">Toggles and numbers below are the live policy. Change, then Apply. Dashed cards marked “Locked guardrail — cannot change here” are the only locked items (3 of them); each one says why it is locked and the unlock procedure. All other switches, numbers, and text are yours to change. Export copies the policy JSON so you can commit it to Git; Import applies a pasted policy as a new version.</p>
 <div id="policy"></div>
 <div class="row" style="margin-top:12px"><input id="policyNote" class="grow" placeholder="Note for this change (goes in audit)">
 <button id="applyPolicy">Apply policy</button><button class="ghost" id="exportPolicy">Export JSON</button></div>
@@ -443,7 +443,7 @@ function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;',
 function renderPolicy(){const secs={};schema.forEach(s=>{(secs[s.section]=secs[s.section]||[]).push(s)});
  $('policy').innerHTML=Object.keys(secs).map(sec=>'<h3>'+esc(sec)+'</h3><div class="grid">'+secs[sec].map(s=>{
   const v=getPath(policy,s.path);let ctl='';
-  if(s.type==='bool')ctl='<div class="row"><span class="switch"><input type="checkbox" data-path="'+s.path+'" '+(v?'checked':'')+(s.locked?' disabled':'')+'><span class="track"></span></span><span>'+(v?'On':'Off')+(s.locked?' (locked)':'')+'</span></div>';
+  if(s.type==='bool')ctl='<div class="row"><span class="switch"><input type="checkbox" data-path="'+s.path+'" '+(v?'checked':'')+(s.locked?' disabled':'')+'><span class="track"></span></span><span>'+(v?'On':'Off')+(s.locked?' <span class="pill lockBadge">Locked guardrail — cannot change here</span>':'')+'</span></div>';
   else if(s.type==='int')ctl='<input type="number" data-path="'+s.path+'" value="'+v+'" min="'+s.min+'" max="'+s.max+'">';
   else if(s.type==='list')ctl='<textarea style="min-height:70px" data-path="'+s.path+'" placeholder="One per line">'+esc((v||[]).join('\n'))+'</textarea>';
   else ctl='<textarea style="min-height:64px" data-path="'+s.path+'">'+esc(v)+'</textarea>';
