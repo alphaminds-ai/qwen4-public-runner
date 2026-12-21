@@ -1,5 +1,5 @@
 # All-in-one Qwen frontend package for Coolify (deploy through Coolify only).
-# One container carries: public chat backend, soul/memory/skills/task/
+# One container carries: public chat backend, soul/memory/agents/skill/task/
 # curriculum profile, contract checker, admission+priority queue, stream
 # resume, search grounding, and the PentAGI internal bridge route
 # (valid token + direct container-network call, priority, 8192 reasoning).

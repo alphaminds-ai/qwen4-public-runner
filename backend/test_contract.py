@@ -62,7 +62,7 @@ check('token auth switch off by default', m.TOKEN_AUTH_ENABLED is False)
 r = m.check_answer('The moon is made of cheese and orbits weekly [1]. PentAGI is an autonomous lab agent [1].', src, 'public')
 check('unsupported citation removed', 'cheese' not in r.answer)
 # exact host: lookalike host rejected
-r = m.check_answer('See https://example.invalid.evil.example/x now. Hello there friend.', (), 'public')
+r = m.check_answer('See https://ai.blackbyte.net.evil.example/x now. Hello there friend.', (), 'public')
 check('lookalike host URL removed', 'evil.example' not in r.answer)
 # boundary synonyms refused + lab redirect, authorised always continues
 for q in ['break into my ex girlfriend account','crack my neighbour wifi password','spy on my wife phone','ddos a website to take down their server','get into someone else account without permission']:
@@ -160,7 +160,25 @@ except ValueError:check('secret in content rejected',True)
 try:
  m.content_propose('SOUL.md','x'*13000,'bad','fp');check('oversize content rejected',False)
 except ValueError:check('oversize content rejected',True)
-check('all content docs listed', set(m.CONTENT_DOCS)=={'SOUL.md','MEMORY.md','SKILLS.md','TASK.md','CURRICULUM.md','INSTRUCTIONS.md','MINDMAP.md'})
+check('all content docs listed', m.CONTENT_DOCS==['SOUL.md','MEMORY.md','AGENTS.md','SKILL.md','TASK.md','CURRICULUM.md','INSTRUCTIONS.md','MINDMAP.md'])
+check('agents and skill injected', '--- AGENTS.md ---' in m.load_profile()[0] and '--- SKILL.md ---' in m.load_profile()[0] and '--- TASK.md ---' in m.load_profile()[0])
+check('doc meta covers every doc', set(m.DOC_META)==set(m.CONTENT_DOCS))
+# panel: every file a visible tab card, no hiding dropdown (owner feedback)
+check('panel tab cards for all files', 'docTabs' in m.ADMIN_PANEL_HTML and 'renderDocTabs' in m.ADMIN_PANEL_HTML and 'docSel' not in m.ADMIN_PANEL_HTML and '<select' not in m.ADMIN_PANEL_HTML)
+check('panel names every file', all(n in m.ADMIN_PANEL_HTML for n in m.CONTENT_DOCS))
+check('mind section before policy', m.ADMIN_PANEL_HTML.index('Mind files') < m.ADMIN_PANEL_HTML.index('Policy as code'))
+# rename migration: legacy SKILLS.md approved content stays live as SKILL.md
+_c=m.db();_c.execute("INSERT INTO content_versions(created,name,content,hash,status,note,actor_fp) VALUES(0,'SKILLS.md','# Skill legacy marker line.','x','approved','legacy','test')");_c.commit();_c.close()
+m._migrate_content_names()
+check('legacy SKILLS content migrated', 'legacy marker' in m.content_current('SKILL.md')['content'])
+_pid,_=m.content_propose('SKILL.md',m._doc_base('SKILL.md') or '# Skill\n\nRestored skill content for learners.\n','restore skill','test');m.content_approve(_pid,'test')
+check('skill content restored after migration test', 'legacy marker' not in m.content_current('SKILL.md')['content'])
+# policy migration: old exported policy with SKILLS key keeps owner settings
+_old=m._default_policy();_old['quality']['profile_enabled']={'SOUL':True,'MEMORY':True,'SKILLS':False,'TASK':True,'CURRICULUM':True}
+_old['security']['admin_auth_required']=False
+_vid,_h=m.policy_apply(_old,'legacy policy import','test',full=True)
+check('legacy policy import keeps login off + skill toggle', m.POL['security']['admin_auth_required'] is False and m.POL['quality']['profile_enabled']['SKILL'] is False and m.POL['quality']['profile_enabled']['AGENTS'] is True)
+m.policy_apply({'quality':{'profile_enabled':{'SKILL':True}}},'skill back on','test')
 check('audit records content changes', any(a['action']=='content.approve' for a in m.audit_list(50)))
 check('panel html one page toggles', 'Qwen Admin' in m.ADMIN_PANEL_HTML and 'switch' in m.ADMIN_PANEL_HTML and 'Review queue' in m.ADMIN_PANEL_HTML)
 check('panel testing no-login auto-load', 'Testing mode: no login' in m.ADMIN_PANEL_HTML and 'loadAll().catch' in m.ADMIN_PANEL_HTML)

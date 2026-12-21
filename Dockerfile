@@ -1,5 +1,5 @@
 # Qwen all-in-one frontend container: backend proxy + profile (soul/memory/
-# skills/task/curriculum) + contract checker + priority queue + PentAGI
+# agents/skill/task/curriculum) + contract checker + priority queue + PentAGI
 # internal bridge route. The model (llama.cpp GPU) and PentAGI itself stay
 # separate containers: graphics device and Docker-socket safety boundaries.
 FROM python:3.12-slim

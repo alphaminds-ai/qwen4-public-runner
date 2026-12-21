@@ -69,14 +69,15 @@ PUBLIC_REASONING=int(os.environ.get('QWEN_PUBLIC_REASONING_BUDGET','128'))
 PRIVATE_REASONING=int(os.environ.get('QWEN_PRIVATE_REASONING_BUDGET','8192'))
 PRIVATE_REASONING_MAX=int(os.environ.get('QWEN_PRIVATE_REASONING_MAX','8192'))
 PRIVATE_TOKEN=os.environ.get('QWEN_PRIVATE_TOKEN','')
-# Public profile files (SOUL/MEMORY/SKILLS/TASK): public-safe only, no
+# Public profile files (SOUL/MEMORY/AGENTS/SKILL/TASK/CURRICULUM):
+# public-safe only, no
 # personal memory. Injected for every public chat visitor. PentAGI internal
 # route does not receive them.
 # Token key auth for chat is PREPARED BUT DISABLED (owner, 2026-12-21:
 # enable later after testing). QWEN_TOKEN_AUTH_ENABLED stays false/absent
 # until owner approves; public chat is public-only until then.
 PROFILE_DIR=os.environ.get('QWEN_PROFILE_DIR','/app/profile')
-PROFILE_FILES=['SOUL.md','MEMORY.md','SKILLS.md','TASK.md','CURRICULUM.md']
+PROFILE_FILES=['SOUL.md','MEMORY.md','AGENTS.md','SKILL.md','TASK.md','CURRICULUM.md']
 CHAT_REASONING=int(os.environ.get('QWEN_CHAT_REASONING_BUDGET','128'))
 TOKEN_AUTH_ENABLED=os.environ.get('QWEN_TOKEN_AUTH_ENABLED','false').strip().lower() in ('1','true','yes','on')
 # Security limits (public abuse / prompt-injection / memory-poisoning defence)
@@ -209,8 +210,22 @@ def _store_policy(p,note,actor_fp,source):
  with _pol_lock:POL=_copy.deepcopy(p);POL_VERSION=vid
  audit(actor_fp,'policy.apply','policy',{'version':vid,'hash':h,'note':(note or '')[:200],'source':source})
  return vid,h
+def _migrate_policy_dict(p):
+ # Rename migration (2026-12-21): SKILLS -> SKILL, AGENTS added. Old stored
+ # or exported policies must keep working and must never reset owner
+ # settings such as admin login off while testing.
+ try:
+  pe=p.get('quality',{}).get('profile_enabled')
+  if isinstance(pe,dict):
+   if 'SKILLS' in pe and 'SKILL' not in pe:pe['SKILL']=pe.pop('SKILLS')
+   else:pe.pop('SKILLS',None)
+   for k in list(pe):
+    if k not in [f[:-3] for f in PROFILE_FILES]:pe.pop(k)
+ except Exception:pass
+ return p
 def policy_apply(patch,note,actor_fp,full=False):
  base=_default_policy() if full else POL
+ if full:patch=_migrate_policy_dict(patch)
  merged=_deep_merge(base,patch)
  return _store_policy(merged,note,actor_fp,'import' if full else 'panel')
 def policy_rollback(vid,actor_fp):
@@ -222,20 +237,36 @@ def _load_policy():
  try:
   c=db();row=c.execute('SELECT id,policy_json FROM policy_versions ORDER BY id DESC LIMIT 1').fetchone();c.close()
   if row:
-   p=validate_policy(_deep_merge(_default_policy(),json.loads(row[1])))
+   p=validate_policy(_deep_merge(_default_policy(),_migrate_policy_dict(json.loads(row[1]))))
    POL=p;POL_VERSION=row[0];return
  except Exception:pass
  try:_store_policy(_default_policy(),'initial policy from code defaults','system','seed')
  except Exception:POL=_default_policy()
-# --- Content governance: soul/memory/skills/task/curriculum/instructions/mindmap
+# --- Content governance: every mind file is a visible tab/card in the panel
+# (owner feedback 2026-12-21: a dropdown hid all files except SOUL.md).
 CONTENT_DOCS=PROFILE_FILES+['INSTRUCTIONS.md','MINDMAP.md']
+DOC_META={
+ 'SOUL.md':('Soul','Who Qwen is: clear simple English, honest critic, patient teacher.'),
+ 'MEMORY.md':('Memory','Public facts Qwen may remember. No personal memory.'),
+ 'AGENTS.md':('Agent rules','How the agent must operate: scope first, answer first, never invent, one next step.'),
+ 'SKILL.md':('Skill','How Qwen teaches and works: ethical hacking teaching, comparisons, citations.'),
+ 'TASK.md':('Task','What Qwen must do for every visitor in this public chat.'),
+ 'CURRICULUM.md':('Curriculum','Ethical hacker learning path, level by level.'),
+ 'INSTRUCTIONS.md':('Instructions','Owner instructions, recorded and versioned. Not sent to visitors.'),
+ 'MINDMAP.md':('Mind map','One-page map of the whole mind. Not sent to visitors.')}
+LEGACY_DOC_ALIASES={'SKILL.md':'SKILLS.md'}  # renamed 2026-12-21
 _DOC_DEFAULTS={
+ 'AGENTS.md':'# Agent rules — how this agent must operate\n\n- Answer first in clear, simple English. Honest criticism, numbers where they matter, one clear next step.\n- Check scope before security teaching: own lab, own system, permission, capture-the-flag, or practice target means teach fully and practically, with no generic refusal. No scope declared: teach the authorised-lab version and ask one short scope question.\n- Never invent prices, dates, links, commands, results, or actions. If it is unknown, say it is unknown. Search only when current or external facts are needed, or the message starts with search:.\n- There is no private mode and no personal memory in this public chat. Do not claim to have done anything outside this chat.\n',
  'INSTRUCTIONS.md':'# Owner instructions — recorded and versioned\n\nAppend-only. Each entry: date, instruction in plain words, where it landed. Edit through the admin panel as a proposal, approve to publish, rollback any time.\n',
  'MINDMAP.md':'# Mind map\n\nQwen4 public assistant: Soul (clear simple English, honest critic, patient teacher), Memory (public facts only), Skills (ethical hacking teaching with scope gate), Curriculum (foundations to defence), Task (help every visitor), Contract (Known, Unknown, NeedsSearch, Refuse), Governance (proposals, checker, CI, owner review queue).\n'}
 def _doc_base(name):
  if name in PROFILE_FILES:
-  try:return open(os.path.join(PROFILE_DIR,name),encoding='utf-8').read()
-  except Exception:return ''
+  for cand in [name,LEGACY_DOC_ALIASES.get(name)]:
+   if not cand:continue
+   try:
+    txt=open(os.path.join(PROFILE_DIR,cand),encoding='utf-8').read()
+    if txt.strip():return txt
+   except Exception:pass
  return _DOC_DEFAULTS.get(name,'')
 def content_current(name):
  if name not in CONTENT_DOCS:raise ValueError('unknown document')
@@ -245,7 +276,9 @@ def content_current(name):
  return {'name':name,'version':0,'content':base,'hash':hashlib.sha256(base.encode()).hexdigest()[:16],'created':None,'note':'file default','source':'file'}
 def content_versions(name=None,limit=100):
  c=db()
- if name:rows=c.execute('SELECT id,created,name,hash,status,note,actor_fp FROM content_versions WHERE name=? ORDER BY id DESC LIMIT ?',(name,min(int(limit),300))).fetchall()
+ if name:
+  names=[name]+([LEGACY_DOC_ALIASES[name]] if name in LEGACY_DOC_ALIASES else [])
+  rows=c.execute('SELECT id,created,name,hash,status,note,actor_fp FROM content_versions WHERE name IN (%s) ORDER BY id DESC LIMIT ?'%(','.join('?'*len(names))),(names+[min(int(limit),300)])).fetchall()
  else:rows=c.execute('SELECT id,created,name,hash,status,note,actor_fp FROM content_versions ORDER BY id DESC LIMIT ?',(min(int(limit),300),)).fetchall()
  c.close();return [dict(r) for r in rows]
 _SECRET_RE=re.compile(r'(?i)(api[_-]?key|password|secret|token)\s*[:=]\s*\S{8,}|ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----')
@@ -273,9 +306,11 @@ def content_approve(vid,actor_fp):
  c=db();row=c.execute('SELECT name,content,status FROM content_versions WHERE id=?',(int(vid),)).fetchone()
  if not row:c.close();raise ValueError('content version not found')
  name,content,status=row
+ name={v:k for k,v in LEGACY_DOC_ALIASES.items()}.get(name,name)
  if status not in ('proposal','superseded','rejected'):c.close();raise ValueError('only a proposal or old version can be approved')
  validate_content(name,content)
- c.execute("UPDATE content_versions SET status='superseded' WHERE name=? AND status='approved'",(name,))
+ c.execute("UPDATE content_versions SET name=? WHERE id=?",(name,int(vid)))
+ c.execute("UPDATE content_versions SET status='superseded' WHERE name IN (?,?) AND status='approved'",(name,LEGACY_DOC_ALIASES.get(name,name)))
  c.execute("UPDATE content_versions SET status='approved' WHERE id=?",(int(vid),));c.commit();c.close()
  audit(actor_fp,'content.approve',name,{'version':int(vid)})
  return name
@@ -298,6 +333,14 @@ def content_diff(name,new_content):
  return '\n'.join(diff[:400]) or '(no difference)'
 try:_load_policy()
 except Exception:pass
+def _migrate_content_names():
+ # Rename migration: SKILLS.md rows become SKILL.md rows, content and
+ # versions preserved, audited once. Idempotent.
+ try:
+  c=db();cur=c.execute("UPDATE content_versions SET name='SKILL.md' WHERE name='SKILLS.md'");n=cur.rowcount;c.commit();c.close()
+  if n:audit('system','content.rename','SKILL.md',{'from':'SKILLS.md','rows':n})
+ except Exception:pass
+_migrate_content_names()
 def _apply_testing_no_login_once():
  # One-time owner testing switch (Coolify env QWEN_ADMIN_TESTING_NO_LOGIN=true):
  # flips admin login off as a normal versioned policy change, once only.
@@ -339,6 +382,12 @@ button.danger{background:var(--card);color:var(--bad);border-color:var(--bad)}
 pre{background:var(--code);border-radius:10px;padding:11px;overflow:auto;white-space:pre-wrap;font-size:13px;max-height:340px}
 table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px solid var(--border);padding:7px;text-align:left;vertical-align:top}
 .pill{display:inline-block;border:1px solid var(--border);border-radius:99px;padding:2px 9px;font-size:13px}
+.docTabs{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:12px 0}
+.docTab{text-align:left;background:var(--card);color:var(--text);border:2px solid var(--border);border-radius:12px;padding:11px;display:grid;gap:3px;font-weight:400}
+.docTab .docName{font-weight:700;font-size:15px}.docTab .docPurpose{color:var(--muted);font-size:13px}
+.docTab .docMeta{color:var(--muted);font-size:12px}
+.docTab[aria-pressed=true]{border-color:var(--accent);outline:2px solid var(--accent);outline-offset:1px}
+.docTab .live{color:var(--accent);font-weight:700}
 #msg{white-space:pre-wrap}.err{color:var(--bad)}@media(max-width:640px){main{padding:10px}section{padding:12px}.grid{grid-template-columns:minmax(0,1fr)}header input{flex:1;min-width:0!important}}
 </style></head><body>
 <header><h1>Qwen Admin</h1><span class="pill" id="statusPill">loading…</span><span class="pill" id="loginPill" hidden>Testing mode: no login · Tailscale only</span>
@@ -352,6 +401,17 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
 
 <section><h2>Status</h2><div id="status" class="muted">Loading live status…</div></section>
 
+<section><h2>Mind files — tap a card to edit</h2>
+<p class="muted">Every file is shown below. SOUL.md, MEMORY.md, AGENTS.md, SKILL.md, TASK.md and CURRICULUM.md are sent to Qwen for every public chat. INSTRUCTIONS.md and MINDMAP.md are owner records only. Edit, see the diff, save as a proposal, then approve to publish. Public profile files are checked for secrets and private terms, and the total size stays limited for speed.</p>
+<div class="docTabs" id="docTabs" role="group" aria-label="Mind files"></div>
+<div class="row"><strong id="docTitle">—</strong><span class="pill" id="docMeta">—</span></div>
+<textarea id="docText" style="margin-top:10px" aria-label="Selected mind file content"></textarea>
+<div class="row"><input id="docNote" class="grow" placeholder="Note for this proposal">
+<button class="ghost" id="diffDoc">Show diff</button><button id="proposeDoc">Save proposal</button>
+<button id="proposeApproveDoc">Save and approve</button></div>
+<pre id="diffOut" hidden></pre>
+<h3>Proposals and versions</h3><div id="docVersions" class="muted">—</div></section>
+
 <section><h2>Policy as code</h2>
 <p class="muted">Toggles and numbers below are the live policy. Change, then Apply. Export copies the policy JSON so you can commit it to Git; Import applies a pasted policy as a new version.</p>
 <div id="policy"></div>
@@ -361,16 +421,6 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
 <div class="row"><button class="ghost" id="importPolicy">Import and apply</button></div>
 <h3>Policy versions and rollback</h3><div id="policyVersions" class="muted">—</div></section>
 
-<section><h2>Mind content: soul, memory, skills, task, curriculum, instructions, mind map</h2>
-<p class="muted">Edit, see the diff, save as a proposal, then approve to publish. Public profile files are checked for secrets and private terms, and the total size stays limited for speed.</p>
-<div class="row"><select id="docSel" class="grow"></select><span class="pill" id="docMeta">—</span></div>
-<textarea id="docText" style="margin-top:10px"></textarea>
-<div class="row"><input id="docNote" class="grow" placeholder="Note for this proposal">
-<button class="ghost" id="diffDoc">Show diff</button><button id="proposeDoc">Save proposal</button>
-<button id="proposeApproveDoc">Save and approve</button></div>
-<pre id="diffOut" hidden></pre>
-<h3>Proposals and versions</h3><div id="docVersions" class="muted">—</div></section>
-
 <section><h2>Review queue: unauthorised harm requests</h2>
 <p class="muted">Qwen teaches the lab version and queues the request here for your decision.</p>
 <div id="review" class="muted">—</div></section>
@@ -378,7 +428,7 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
 <section><h2>Audit log</h2><div id="audit" class="muted">—</div></section>
 </main>
 <script>
-const $=id=>document.getElementById(id);let schema=[],policy=null,docs=[];
+const $=id=>document.getElementById(id);let schema=[],policy=null,docs=[],currentDoc='SOUL.md',docDirty=false;
 const themeBtn=$('theme');function setTheme(t){document.documentElement.dataset.theme=t;themeBtn.textContent=t==='dark'?'Light':'Dark';try{localStorage.setItem('qwen-admin-theme',t)}catch(e){}}
 setTheme((()=>{try{return localStorage.getItem('qwen-admin-theme')}catch(e){return null}})()||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'));
 themeBtn.onclick=()=>setTheme(document.documentElement.dataset.theme==='dark'?'light':'dark');
@@ -414,16 +464,24 @@ async function loadAll(){
  'Review pending: '+st.review_pending,'Profile chars: '+Object.values(st.profile_files).reduce((a,b)=>a+b,0)].map(esc).join(' · ');
  const pol=await api('/admin/policy');policy=pol.policy;schema=pol.schema;renderPolicy();
  $('policyVersions').innerHTML=table(pol.versions,[['Version',r=>'v'+r.id],['When',r=>esc(when(r.created))],['Note',r=>esc(r.note)],['Source',r=>esc(r.source)],['',r=>'<button class="ghost" onclick="rollbackPolicy('+r.id+')">Rollback</button>']]);
- const c=await api('/admin/content');docs=c.docs;
- $('docSel').innerHTML=docs.map(d=>'<option>'+esc(d.name)+'</option>').join('');await loadDoc();
+ const c=await api('/admin/content');docs=c.docs;renderDocTabs();await loadDoc(currentDoc);
  const rv=await api('/admin/review-queue?status=pending');
  $('review').innerHTML=table(rv.items,[['#',r=>r.id],['When',r=>esc(when(r.created))],['Request',r=>esc(r.query)],['',r=>'<button class="ghost" onclick="resolveReview('+r.id+',\'approved_lab\')">Approve lab teaching</button> <button class="danger" onclick="resolveReview('+r.id+',\'dismissed\')">Dismiss</button>']]);
  const au=await api('/admin/audit?limit=50');
  $('audit').innerHTML=table(au.items,[['When',r=>esc(when(r.created))],['Action',r=>esc(r.action)],['Target',r=>esc(r.target)],['Detail',r=>esc(r.detail)]]);
  msg('Loaded. Policy version '+pol.version+'.')}
-async function loadDoc(){const name=$('docSel').value;if(!name)return;
+function renderDocTabs(){$('docTabs').innerHTML=docs.map(d=>
+ '<button type="button" class="docTab" data-doc="'+esc(d.name)+'" aria-pressed="'+(d.name===currentDoc)+'">'+
+ '<span class="docName">'+esc(d.name)+'</span><span class="docPurpose">'+esc(d.purpose||'')+'</span>'+
+ '<span class="docMeta">'+(d.injected?'<span class="live">Live in prompt</span>':'Owner record only')+' · v'+d.version+' · '+d.chars+' chars</span></button>').join('');
+ document.querySelectorAll('[data-doc]').forEach(b=>b.onclick=async()=>{
+  if(b.dataset.doc===currentDoc)return;
+  if(docDirty&&!confirm('You have unsaved changes in '+currentDoc+'. Switch file and lose them?'))return;
+  try{await loadDoc(b.dataset.doc)}catch(e){msg(e.message,1)}})}
+async function loadDoc(name){if(!name)return;currentDoc=name;docDirty=false;renderDocTabs();
  const d=await api('/admin/content?name='+encodeURIComponent(name));
- $('docText').value=d.doc.content;$('docMeta').textContent=name+' · v'+d.doc.version+' · '+d.doc.source+' · '+d.doc.content.length+' chars';
+ $('docText').value=d.doc.content;$('docTitle').textContent=name;
+ $('docMeta').textContent=name+' · v'+d.doc.version+' · '+d.doc.source+' · '+d.doc.content.length+' chars';
  $('diffOut').hidden=true;
  $('docVersions').innerHTML=table(d.versions,[['Version',r=>'v'+r.id],['Status',r=>esc(r.status)],['When',r=>esc(when(r.created))],['Note',r=>esc(r.note)],
  ['Actions',r=>(r.status==='proposal'?'<button onclick="approveDoc('+r.id+')">Approve</button> <button class="danger" onclick="rejectDoc('+r.id+')">Reject</button>':'<button class="ghost" onclick="rollbackDoc('+r.id+')">Rollback to this</button>')]])}
@@ -440,10 +498,10 @@ $('exportPolicy').onclick=async()=>{try{await navigator.clipboard.writeText(JSON
 $('importPolicy').onclick=async()=>{try{const p=JSON.parse($('importBox').value);
  const r=await api('/admin/policy',{method:'POST',body:JSON.stringify({policy:p,full:true,note:'import from panel'})});
  msg('Imported as policy version '+r.version+'.');await loadAll()}catch(e){msg(e.message,1)}};
-$('docSel').onchange=()=>loadDoc().catch(e=>msg(e.message,1));
-$('diffDoc').onclick=async()=>{try{const r=await api('/admin/content/diff',{method:'POST',body:JSON.stringify({name:$('docSel').value,content:$('docText').value})});
+$('docText').addEventListener('input',()=>{docDirty=true});
+$('diffDoc').onclick=async()=>{try{const r=await api('/admin/content/diff',{method:'POST',body:JSON.stringify({name:currentDoc,content:$('docText').value})});
  $('diffOut').textContent=r.diff;$('diffOut').hidden=false}catch(e){msg(e.message,1)}};
-async function propose(approve){try{const r=await api('/admin/content/propose',{method:'POST',body:JSON.stringify({name:$('docSel').value,content:$('docText').value,note:$('docNote').value})});
+async function propose(approve){try{const r=await api('/admin/content/propose',{method:'POST',body:JSON.stringify({name:currentDoc,content:$('docText').value,note:$('docNote').value})});
  if(approve)await api('/admin/content/approve',{method:'POST',body:JSON.stringify({id:r.id})});
  msg(approve?'Saved and approved.':'Proposal saved. Approve it below to publish.');await loadAll()}catch(e){msg(e.message,1)}}
 $('proposeDoc').onclick=()=>propose(false);$('proposeApproveDoc').onclick=()=>propose(true);
@@ -755,7 +813,7 @@ def needs_search(query,messages):
  if q.startswith('search:'):return True
  if len(q)<25:return False
  if q.startswith(('hello','hi ','hey','good morning','good evening','thank','ok','why','how are you')) and '?' not in q[10:]:return False
- no_search=('coolify','trigate','pentagi','qwen','home lab','soul','memory','task.md','skills','what next','vpn ticket')
+ no_search=('coolify','trigate','pentagi','qwen','home lab','soul','memory','task.md','skill','agents','what next','vpn ticket')
  if any(w in q for w in no_search):return False
  triggers=('latest','today','news','price','cost','how much','release','released','version','weather','stock','exchange rate','visa','law','regulation','deadline','schedule','score','who won','compare','cheapest','best plan','buy','offer','discount','2026','2027')
  return any(w in q for w in triggers)
@@ -1046,7 +1104,7 @@ class H(BaseHTTPRequestHandler):
    if name:
     try:return self.send_json({'doc':content_current(name),'versions':content_versions(name)})
     except Exception as e:return self.send_json({'error':str(e)},400)
-   return self.send_json({'docs':[{'name':n,'version':content_current(n)['version'],'chars':len(content_current(n)['content'])} for n in CONTENT_DOCS]})
+   return self.send_json({'docs':[{'name':n,'label':DOC_META[n][0],'purpose':DOC_META[n][1],'injected':n in PROFILE_FILES,'version':content_current(n)['version'],'source':content_current(n)['source'],'chars':len(content_current(n)['content'])} for n in CONTENT_DOCS]})
   elif path=='/admin/review-queue':
    if not admin_ok(self.headers):return self.send_json({'error':'not found'},404)
    qs=parse_qs(u.query);status=(qs.get('status') or ['pending'])[0]

@@ -26,7 +26,7 @@ for f in sorted(profile.glob('*.md')):
 print('profile total chars', total)
 if total > 9000:
     fails.append(f'profile too large: {total} > 9000 (prefill cost)')
-for name in ['SOUL.md', 'MEMORY.md', 'SKILLS.md', 'TASK.md', 'CURRICULUM.md']:
+for name in ['SOUL.md', 'MEMORY.md', 'AGENTS.md', 'SKILL.md', 'TASK.md', 'CURRICULUM.md']:
     if not (profile / name).exists():
         fails.append(f'missing profile/{name}')
 print('FAILURES', fails)

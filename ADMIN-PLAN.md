@@ -7,7 +7,7 @@ rolled back. A small set of guardrails is locked and cannot be switched off.
 
 ## How to reach it
 
-- Panel: `https://host.example.invalid:18089/admin/panel`
+- Panel: `https://<tailnet-host>:18089/admin/panel`
   (Tailscale only; the container port is bound to the mini computer itself,
   and Tailscale Serve publishes it only inside the tailnet.)
 - Login: OFF while the owner tests (21 December 2026). The panel opens
@@ -43,15 +43,19 @@ Locked: audit logging, public health minimising.
 Contract checker toggles (invented URLs, citation range, citation support,
 numeric claims, private leaks, false claims, citation proof), unknown and
 lab-redirect messages, and per-file prompt injection switches for SOUL,
-MEMORY, SKILLS, TASK and CURRICULUM. Locked: the core unauthorised-harm
+MEMORY, AGENTS, SKILL, TASK and CURRICULUM. Locked: the core unauthorised-harm
 boundary. Lab teaching always continues; unauthorised harm redirects to the
 lab equivalent and queues for owner review. The lab redirect message cannot
 be saved unless it still teaches the lab equivalent.
 
 ## Mind content governance
 
-Documents: SOUL.md, MEMORY.md, SKILLS.md, TASK.md, CURRICULUM.md,
-INSTRUCTIONS.md, MINDMAP.md. For each: edit in the panel, view a line diff
+Documents: SOUL.md, MEMORY.md, AGENTS.md, SKILL.md, TASK.md,
+CURRICULUM.md, INSTRUCTIONS.md, MINDMAP.md. All eight are shown as
+visible tab cards in the panel (no dropdown; owner feedback 21 December
+2026 — a dropdown hid every file except SOUL.md). Tap a card to edit
+that file; cards show purpose, version, size, and whether the file is
+live in the public prompt or an owner record only. For each: edit in the panel, view a line diff
 against the live version, save as a proposal (not live), approve to publish,
 reject to discard, or roll back to any earlier version. Approved profile
 content is injected into the public prompt immediately, no redeploy.

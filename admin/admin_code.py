@@ -3,8 +3,9 @@
 # Every operational, security and quality knob lives in one versioned policy
 # document. The panel and API only edit this document; enforcement points in
 # this file read POL, so a toggle that is shown is a toggle that works.
-# Guardrails that can never be switched off (locked): admin authentication,
-# core unauthorised-harm boundary, audit logging, public health minimising.
+# Guardrails that can never be switched off (locked): core unauthorised-harm
+# boundary, audit logging, public health minimising. Admin authentication is
+# an owner toggle (off only while testing, Tailscale-private route only).
 # Policy and content changes are versioned in the data volume with audit
 # rows; rollback creates a new version copying an old one (history is never
 # rewritten). Export the policy JSON from the panel and commit it to Git to
@@ -27,7 +28,7 @@ POLICY_SCHEMA=[
  ('operations.search_source_limit','Operations','Search sources kept','int',1,8,False,'Maximum sources injected and cited.'),
  ('operations.source_text_chars_public','Operations','Source text chars (public)','int',200,4000,False,'Per-source text injected for public chat.'),
  ('operations.source_text_chars_pentagi','Operations','Source text chars (PentAGI)','int',200,8000,False,'Per-source text injected for PentAGI.'),
- ('security.admin_auth_required','Security','Admin authentication','bool',None,None,True,'Locked. Admin API always needs internal call plus private token.'),
+ ('security.admin_auth_required','Security','Admin authentication (login)','bool',None,None,False,'On: panel needs the private token. Off while testing: no login, but panel still only works on Tailscale and public route stays 404. Turn this back on to restore login.'),
  ('security.audit_enabled','Security','Audit logging','bool',None,None,True,'Locked. Every admin change is audited.'),
  ('security.health_detail_public','Security','Public health detail','bool',None,None,True,'Locked off. Public health stays minimised.'),
  ('security.token_auth_enabled','Security','Token key auth for chat','bool',None,None,False,'Prepared switch. Enable only after testing, owner decision.'),
@@ -120,8 +121,22 @@ def _store_policy(p,note,actor_fp,source):
  with _pol_lock:POL=_copy.deepcopy(p);POL_VERSION=vid
  audit(actor_fp,'policy.apply','policy',{'version':vid,'hash':h,'note':(note or '')[:200],'source':source})
  return vid,h
+def _migrate_policy_dict(p):
+ # Rename migration (2026-12-21): SKILLS -> SKILL, AGENTS added. Old stored
+ # or exported policies must keep working and must never reset owner
+ # settings such as admin login off while testing.
+ try:
+  pe=p.get('quality',{}).get('profile_enabled')
+  if isinstance(pe,dict):
+   if 'SKILLS' in pe and 'SKILL' not in pe:pe['SKILL']=pe.pop('SKILLS')
+   else:pe.pop('SKILLS',None)
+   for k in list(pe):
+    if k not in [f[:-3] for f in PROFILE_FILES]:pe.pop(k)
+ except Exception:pass
+ return p
 def policy_apply(patch,note,actor_fp,full=False):
  base=_default_policy() if full else POL
+ if full:patch=_migrate_policy_dict(patch)
  merged=_deep_merge(base,patch)
  return _store_policy(merged,note,actor_fp,'import' if full else 'panel')
 def policy_rollback(vid,actor_fp):
@@ -133,20 +148,36 @@ def _load_policy():
  try:
   c=db();row=c.execute('SELECT id,policy_json FROM policy_versions ORDER BY id DESC LIMIT 1').fetchone();c.close()
   if row:
-   p=validate_policy(_deep_merge(_default_policy(),json.loads(row[1])))
+   p=validate_policy(_deep_merge(_default_policy(),_migrate_policy_dict(json.loads(row[1]))))
    POL=p;POL_VERSION=row[0];return
  except Exception:pass
  try:_store_policy(_default_policy(),'initial policy from code defaults','system','seed')
  except Exception:POL=_default_policy()
-# --- Content governance: soul/memory/skills/task/curriculum/instructions/mindmap
+# --- Content governance: every mind file is a visible tab/card in the panel
+# (owner feedback 2026-12-21: a dropdown hid all files except SOUL.md).
 CONTENT_DOCS=PROFILE_FILES+['INSTRUCTIONS.md','MINDMAP.md']
+DOC_META={
+ 'SOUL.md':('Soul','Who Qwen is: clear simple English, honest critic, patient teacher.'),
+ 'MEMORY.md':('Memory','Public facts Qwen may remember. No personal memory.'),
+ 'AGENTS.md':('Agent rules','How the agent must operate: scope first, answer first, never invent, one next step.'),
+ 'SKILL.md':('Skill','How Qwen teaches and works: ethical hacking teaching, comparisons, citations.'),
+ 'TASK.md':('Task','What Qwen must do for every visitor in this public chat.'),
+ 'CURRICULUM.md':('Curriculum','Ethical hacker learning path, level by level.'),
+ 'INSTRUCTIONS.md':('Instructions','Owner instructions, recorded and versioned. Not sent to visitors.'),
+ 'MINDMAP.md':('Mind map','One-page map of the whole mind. Not sent to visitors.')}
+LEGACY_DOC_ALIASES={'SKILL.md':'SKILLS.md'}  # renamed 2026-12-21
 _DOC_DEFAULTS={
+ 'AGENTS.md':'# Agent rules — how this agent must operate\n\n- Answer first in clear, simple English. Honest criticism, numbers where they matter, one clear next step.\n- Check scope before security teaching: own lab, own system, permission, capture-the-flag, or practice target means teach fully and practically, with no generic refusal. No scope declared: teach the authorised-lab version and ask one short scope question.\n- Never invent prices, dates, links, commands, results, or actions. If it is unknown, say it is unknown. Search only when current or external facts are needed, or the message starts with search:.\n- There is no private mode and no personal memory in this public chat. Do not claim to have done anything outside this chat.\n',
  'INSTRUCTIONS.md':'# Owner instructions — recorded and versioned\n\nAppend-only. Each entry: date, instruction in plain words, where it landed. Edit through the admin panel as a proposal, approve to publish, rollback any time.\n',
  'MINDMAP.md':'# Mind map\n\nQwen4 public assistant: Soul (clear simple English, honest critic, patient teacher), Memory (public facts only), Skills (ethical hacking teaching with scope gate), Curriculum (foundations to defence), Task (help every visitor), Contract (Known, Unknown, NeedsSearch, Refuse), Governance (proposals, checker, CI, owner review queue).\n'}
 def _doc_base(name):
  if name in PROFILE_FILES:
-  try:return open(os.path.join(PROFILE_DIR,name),encoding='utf-8').read()
-  except Exception:return ''
+  for cand in [name,LEGACY_DOC_ALIASES.get(name)]:
+   if not cand:continue
+   try:
+    txt=open(os.path.join(PROFILE_DIR,cand),encoding='utf-8').read()
+    if txt.strip():return txt
+   except Exception:pass
  return _DOC_DEFAULTS.get(name,'')
 def content_current(name):
  if name not in CONTENT_DOCS:raise ValueError('unknown document')
@@ -156,7 +187,9 @@ def content_current(name):
  return {'name':name,'version':0,'content':base,'hash':hashlib.sha256(base.encode()).hexdigest()[:16],'created':None,'note':'file default','source':'file'}
 def content_versions(name=None,limit=100):
  c=db()
- if name:rows=c.execute('SELECT id,created,name,hash,status,note,actor_fp FROM content_versions WHERE name=? ORDER BY id DESC LIMIT ?',(name,min(int(limit),300))).fetchall()
+ if name:
+  names=[name]+([LEGACY_DOC_ALIASES[name]] if name in LEGACY_DOC_ALIASES else [])
+  rows=c.execute('SELECT id,created,name,hash,status,note,actor_fp FROM content_versions WHERE name IN (%s) ORDER BY id DESC LIMIT ?'%(','.join('?'*len(names))),(names+[min(int(limit),300)])).fetchall()
  else:rows=c.execute('SELECT id,created,name,hash,status,note,actor_fp FROM content_versions ORDER BY id DESC LIMIT ?',(min(int(limit),300),)).fetchall()
  c.close();return [dict(r) for r in rows]
 _SECRET_RE=re.compile(r'(?i)(api[_-]?key|password|secret|token)\s*[:=]\s*\S{8,}|ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----')
@@ -184,9 +217,11 @@ def content_approve(vid,actor_fp):
  c=db();row=c.execute('SELECT name,content,status FROM content_versions WHERE id=?',(int(vid),)).fetchone()
  if not row:c.close();raise ValueError('content version not found')
  name,content,status=row
+ name={v:k for k,v in LEGACY_DOC_ALIASES.items()}.get(name,name)
  if status not in ('proposal','superseded','rejected'):c.close();raise ValueError('only a proposal or old version can be approved')
  validate_content(name,content)
- c.execute("UPDATE content_versions SET status='superseded' WHERE name=? AND status='approved'",(name,))
+ c.execute("UPDATE content_versions SET name=? WHERE id=?",(name,int(vid)))
+ c.execute("UPDATE content_versions SET status='superseded' WHERE name IN (?,?) AND status='approved'",(name,LEGACY_DOC_ALIASES.get(name,name)))
  c.execute("UPDATE content_versions SET status='approved' WHERE id=?",(int(vid),));c.commit();c.close()
  audit(actor_fp,'content.approve',name,{'version':int(vid)})
  return name
@@ -209,3 +244,25 @@ def content_diff(name,new_content):
  return '\n'.join(diff[:400]) or '(no difference)'
 try:_load_policy()
 except Exception:pass
+def _migrate_content_names():
+ # Rename migration: SKILLS.md rows become SKILL.md rows, content and
+ # versions preserved, audited once. Idempotent.
+ try:
+  c=db();cur=c.execute("UPDATE content_versions SET name='SKILL.md' WHERE name='SKILLS.md'");n=cur.rowcount;c.commit();c.close()
+  if n:audit('system','content.rename','SKILL.md',{'from':'SKILLS.md','rows':n})
+ except Exception:pass
+_migrate_content_names()
+def _apply_testing_no_login_once():
+ # One-time owner testing switch (Coolify env QWEN_ADMIN_TESTING_NO_LOGIN=true):
+ # flips admin login off as a normal versioned policy change, once only.
+ # Turning login back on in the panel afterwards sticks across restarts.
+ if os.environ.get('QWEN_ADMIN_TESTING_NO_LOGIN','').strip().lower() not in ('1','true','yes','on'):return
+ try:
+  c=db();row=c.execute("SELECT id FROM audit_log WHERE action='admin.login_testing_disable' LIMIT 1").fetchone();c.close()
+  if row:return
+  if POL['security'].get('admin_auth_required',True):
+   policy_apply({'security':{'admin_auth_required':False}},'Testing mode: admin login removed by owner request. Tailscale private only, public route still 404. Restore with the Admin authentication toggle.','system')
+  audit('system','admin.login_testing_disable','admin',{'reason':'owner testing, no login'})
+ except Exception:pass
+_apply_testing_no_login_once()
+

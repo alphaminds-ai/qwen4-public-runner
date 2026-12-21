@@ -47,7 +47,8 @@
     "profile_enabled": {
       "SOUL": true,
       "MEMORY": true,
-      "SKILLS": true,
+      "AGENTS": true,
+      "SKILL": true,
       "TASK": true,
       "CURRICULUM": true
     }

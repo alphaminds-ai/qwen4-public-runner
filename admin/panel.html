@@ -25,18 +25,35 @@ button.danger{background:var(--card);color:var(--bad);border-color:var(--bad)}
 pre{background:var(--code);border-radius:10px;padding:11px;overflow:auto;white-space:pre-wrap;font-size:13px;max-height:340px}
 table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px solid var(--border);padding:7px;text-align:left;vertical-align:top}
 .pill{display:inline-block;border:1px solid var(--border);border-radius:99px;padding:2px 9px;font-size:13px}
+.docTabs{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:12px 0}
+.docTab{text-align:left;background:var(--card);color:var(--text);border:2px solid var(--border);border-radius:12px;padding:11px;display:grid;gap:3px;font-weight:400}
+.docTab .docName{font-weight:700;font-size:15px}.docTab .docPurpose{color:var(--muted);font-size:13px}
+.docTab .docMeta{color:var(--muted);font-size:12px}
+.docTab[aria-pressed=true]{border-color:var(--accent);outline:2px solid var(--accent);outline-offset:1px}
+.docTab .live{color:var(--accent);font-weight:700}
 #msg{white-space:pre-wrap}.err{color:var(--bad)}@media(max-width:640px){main{padding:10px}section{padding:12px}.grid{grid-template-columns:minmax(0,1fr)}header input{flex:1;min-width:0!important}}
 </style></head><body>
-<header><h1>Qwen Admin</h1><span class="pill" id="statusPill">not connected</span>
+<header><h1>Qwen Admin</h1><span class="pill" id="statusPill">loading…</span><span class="pill" id="loginPill" hidden>Testing mode: no login · Tailscale only</span>
 <span class="grow"></span>
-<input id="token" type="password" placeholder="Private admin token" autocomplete="off" style="min-width:210px;flex:0 1 260px">
-<button id="connect">Connect</button>
+<input id="token" type="password" placeholder="Private admin token" autocomplete="off" style="min-width:210px;flex:0 1 260px" hidden>
+<button id="connect" hidden>Connect</button>
 <button class="ghost" id="theme" aria-label="Toggle light and dark">Dark</button></header>
 <main>
-<p class="muted" style="margin:0">Private panel. It only works on your Tailscale network with your private token. Every change is versioned and audited, and rollback never deletes history. Locked guardrails cannot be switched off: admin login, core unauthorised-harm boundary, audit log, and private health detail.</p>
+<p class="muted" style="margin:0">Private panel. It only works on your Tailscale network; the public route stays hidden (404). Login is off while you test — turn “Admin authentication (login)” back on in Security below to restore the token login. Every change is versioned and audited, and rollback never deletes history. Locked guardrails cannot be switched off: core unauthorised-harm boundary, audit log, and private health detail.</p>
 <div id="msg" role="status"></div>
 
-<section><h2>Status</h2><div id="status" class="muted">Connect to load live status.</div></section>
+<section><h2>Status</h2><div id="status" class="muted">Loading live status…</div></section>
+
+<section><h2>Mind files — tap a card to edit</h2>
+<p class="muted">Every file is shown below. SOUL.md, MEMORY.md, AGENTS.md, SKILL.md, TASK.md and CURRICULUM.md are sent to Qwen for every public chat. INSTRUCTIONS.md and MINDMAP.md are owner records only. Edit, see the diff, save as a proposal, then approve to publish. Public profile files are checked for secrets and private terms, and the total size stays limited for speed.</p>
+<div class="docTabs" id="docTabs" role="group" aria-label="Mind files"></div>
+<div class="row"><strong id="docTitle">—</strong><span class="pill" id="docMeta">—</span></div>
+<textarea id="docText" style="margin-top:10px" aria-label="Selected mind file content"></textarea>
+<div class="row"><input id="docNote" class="grow" placeholder="Note for this proposal">
+<button class="ghost" id="diffDoc">Show diff</button><button id="proposeDoc">Save proposal</button>
+<button id="proposeApproveDoc">Save and approve</button></div>
+<pre id="diffOut" hidden></pre>
+<h3>Proposals and versions</h3><div id="docVersions" class="muted">—</div></section>
 
 <section><h2>Policy as code</h2>
 <p class="muted">Toggles and numbers below are the live policy. Change, then Apply. Export copies the policy JSON so you can commit it to Git; Import applies a pasted policy as a new version.</p>
@@ -47,16 +64,6 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
 <div class="row"><button class="ghost" id="importPolicy">Import and apply</button></div>
 <h3>Policy versions and rollback</h3><div id="policyVersions" class="muted">—</div></section>
 
-<section><h2>Mind content: soul, memory, skills, task, curriculum, instructions, mind map</h2>
-<p class="muted">Edit, see the diff, save as a proposal, then approve to publish. Public profile files are checked for secrets and private terms, and the total size stays limited for speed.</p>
-<div class="row"><select id="docSel" class="grow"></select><span class="pill" id="docMeta">—</span></div>
-<textarea id="docText" style="margin-top:10px"></textarea>
-<div class="row"><input id="docNote" class="grow" placeholder="Note for this proposal">
-<button class="ghost" id="diffDoc">Show diff</button><button id="proposeDoc">Save proposal</button>
-<button id="proposeApproveDoc">Save and approve</button></div>
-<pre id="diffOut" hidden></pre>
-<h3>Proposals and versions</h3><div id="docVersions" class="muted">—</div></section>
-
 <section><h2>Review queue: unauthorised harm requests</h2>
 <p class="muted">Qwen teaches the lab version and queues the request here for your decision.</p>
 <div id="review" class="muted">—</div></section>
@@ -64,7 +71,7 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
 <section><h2>Audit log</h2><div id="audit" class="muted">—</div></section>
 </main>
 <script>
-const $=id=>document.getElementById(id);let schema=[],policy=null,docs=[];
+const $=id=>document.getElementById(id);let schema=[],policy=null,docs=[],currentDoc='SOUL.md',docDirty=false;
 const themeBtn=$('theme');function setTheme(t){document.documentElement.dataset.theme=t;themeBtn.textContent=t==='dark'?'Light':'Dark';try{localStorage.setItem('qwen-admin-theme',t)}catch(e){}}
 setTheme((()=>{try{return localStorage.getItem('qwen-admin-theme')}catch(e){return null}})()||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'));
 themeBtn.onclick=()=>setTheme(document.documentElement.dataset.theme==='dark'?'light':'dark');
@@ -94,22 +101,30 @@ function table(rows,cols){if(!rows.length)return '<span class="muted">Nothing he
  rows.map(r=>'<tr>'+cols.map(c=>'<td>'+c[1](r)+'</td>').join('')+'</tr>').join('')+'</table></div>'}
 function when(ts){return ts?new Date(ts*1000).toLocaleString():'—'}
 async function loadAll(){
- const st=await api('/admin/status');$('statusPill').textContent='connected · policy v'+st.policy_version;
+ const st=await api('/admin/status');$('statusPill').textContent='connected · policy v'+st.policy_version;$('loginPill').hidden=!!st.admin_auth_required;$('token').hidden=true;$('connect').hidden=true;
  $('status').innerHTML=['Queue waiting: '+st.queue_waiting,'Circuit open: '+(st.circuit_open?'yes':'no'),
- 'Public chat: '+(st.public_enabled?'on':'off'),'Token auth: '+(st.token_auth_enabled?'on':'off'),
+ 'Public chat: '+(st.public_enabled?'on':'off'),'Admin login: '+(st.admin_auth_required?'on (token)':'off (testing)'),'Token auth: '+(st.token_auth_enabled?'on':'off'),
  'Review pending: '+st.review_pending,'Profile chars: '+Object.values(st.profile_files).reduce((a,b)=>a+b,0)].map(esc).join(' · ');
  const pol=await api('/admin/policy');policy=pol.policy;schema=pol.schema;renderPolicy();
  $('policyVersions').innerHTML=table(pol.versions,[['Version',r=>'v'+r.id],['When',r=>esc(when(r.created))],['Note',r=>esc(r.note)],['Source',r=>esc(r.source)],['',r=>'<button class="ghost" onclick="rollbackPolicy('+r.id+')">Rollback</button>']]);
- const c=await api('/admin/content');docs=c.docs;
- $('docSel').innerHTML=docs.map(d=>'<option>'+esc(d.name)+'</option>').join('');await loadDoc();
+ const c=await api('/admin/content');docs=c.docs;renderDocTabs();await loadDoc(currentDoc);
  const rv=await api('/admin/review-queue?status=pending');
  $('review').innerHTML=table(rv.items,[['#',r=>r.id],['When',r=>esc(when(r.created))],['Request',r=>esc(r.query)],['',r=>'<button class="ghost" onclick="resolveReview('+r.id+',\'approved_lab\')">Approve lab teaching</button> <button class="danger" onclick="resolveReview('+r.id+',\'dismissed\')">Dismiss</button>']]);
  const au=await api('/admin/audit?limit=50');
  $('audit').innerHTML=table(au.items,[['When',r=>esc(when(r.created))],['Action',r=>esc(r.action)],['Target',r=>esc(r.target)],['Detail',r=>esc(r.detail)]]);
  msg('Loaded. Policy version '+pol.version+'.')}
-async function loadDoc(){const name=$('docSel').value;if(!name)return;
+function renderDocTabs(){$('docTabs').innerHTML=docs.map(d=>
+ '<button type="button" class="docTab" data-doc="'+esc(d.name)+'" aria-pressed="'+(d.name===currentDoc)+'">'+
+ '<span class="docName">'+esc(d.name)+'</span><span class="docPurpose">'+esc(d.purpose||'')+'</span>'+
+ '<span class="docMeta">'+(d.injected?'<span class="live">Live in prompt</span>':'Owner record only')+' · v'+d.version+' · '+d.chars+' chars</span></button>').join('');
+ document.querySelectorAll('[data-doc]').forEach(b=>b.onclick=async()=>{
+  if(b.dataset.doc===currentDoc)return;
+  if(docDirty&&!confirm('You have unsaved changes in '+currentDoc+'. Switch file and lose them?'))return;
+  try{await loadDoc(b.dataset.doc)}catch(e){msg(e.message,1)}})}
+async function loadDoc(name){if(!name)return;currentDoc=name;docDirty=false;renderDocTabs();
  const d=await api('/admin/content?name='+encodeURIComponent(name));
- $('docText').value=d.doc.content;$('docMeta').textContent=name+' · v'+d.doc.version+' · '+d.doc.source+' · '+d.doc.content.length+' chars';
+ $('docText').value=d.doc.content;$('docTitle').textContent=name;
+ $('docMeta').textContent=name+' · v'+d.doc.version+' · '+d.doc.source+' · '+d.doc.content.length+' chars';
  $('diffOut').hidden=true;
  $('docVersions').innerHTML=table(d.versions,[['Version',r=>'v'+r.id],['Status',r=>esc(r.status)],['When',r=>esc(when(r.created))],['Note',r=>esc(r.note)],
  ['Actions',r=>(r.status==='proposal'?'<button onclick="approveDoc('+r.id+')">Approve</button> <button class="danger" onclick="rejectDoc('+r.id+')">Reject</button>':'<button class="ghost" onclick="rollbackDoc('+r.id+')">Rollback to this</button>')]])}
@@ -126,12 +141,12 @@ $('exportPolicy').onclick=async()=>{try{await navigator.clipboard.writeText(JSON
 $('importPolicy').onclick=async()=>{try{const p=JSON.parse($('importBox').value);
  const r=await api('/admin/policy',{method:'POST',body:JSON.stringify({policy:p,full:true,note:'import from panel'})});
  msg('Imported as policy version '+r.version+'.');await loadAll()}catch(e){msg(e.message,1)}};
-$('docSel').onchange=()=>loadDoc().catch(e=>msg(e.message,1));
-$('diffDoc').onclick=async()=>{try{const r=await api('/admin/content/diff',{method:'POST',body:JSON.stringify({name:$('docSel').value,content:$('docText').value})});
+$('docText').addEventListener('input',()=>{docDirty=true});
+$('diffDoc').onclick=async()=>{try{const r=await api('/admin/content/diff',{method:'POST',body:JSON.stringify({name:currentDoc,content:$('docText').value})});
  $('diffOut').textContent=r.diff;$('diffOut').hidden=false}catch(e){msg(e.message,1)}};
-async function propose(approve){try{const r=await api('/admin/content/propose',{method:'POST',body:JSON.stringify({name:$('docSel').value,content:$('docText').value,note:$('docNote').value})});
+async function propose(approve){try{const r=await api('/admin/content/propose',{method:'POST',body:JSON.stringify({name:currentDoc,content:$('docText').value,note:$('docNote').value})});
  if(approve)await api('/admin/content/approve',{method:'POST',body:JSON.stringify({id:r.id})});
  msg(approve?'Saved and approved.':'Proposal saved. Approve it below to publish.');await loadAll()}catch(e){msg(e.message,1)}}
 $('proposeDoc').onclick=()=>propose(false);$('proposeApproveDoc').onclick=()=>propose(true);
-if(tok()){$('token').value='';loadAll().catch(e=>msg(e.message,1))}
+loadAll().catch(e=>{$('token').hidden=false;$('connect').hidden=false;$('statusPill').textContent='login required';msg('Enter the private admin token to connect.',1)})
 </script></body></html>
