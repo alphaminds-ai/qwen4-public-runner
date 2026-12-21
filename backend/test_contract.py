@@ -108,7 +108,14 @@ check('review queue stores unauthorised request', any('someone else' in i['query
 class HH(dict):
     def get(self,k,d=''): return super().get(k,d)
 check('admin denied public route', not m.admin_ok(HH({'X-Forwarded-For':'1.2.3.4','Authorization':'Bearer x'})))
-check('admin denied no token internal', not m.admin_ok(HH({})))
+m.policy_apply({'security':{'admin_auth_required':True}},'login on for test','fp-admin')
+check('admin denied no token internal when login on', not m.admin_ok(HH({})))
+m.policy_apply({'security':{'admin_auth_required':False}},'testing no login','fp-admin')
+check('admin no login on tailnet while testing', m.admin_ok(HH({'X-Forwarded-For':'100.100.1.2'})))
+check('admin no login direct internal while testing', m.admin_ok(HH({})))
+check('admin still denied public route with login off', not m.admin_ok(HH({'X-Forwarded-For':'8.8.8.8'})))
+m.policy_apply({'security':{'admin_auth_required':True}},'restore login','fp-admin')
+check('admin login restored by toggle', not m.admin_ok(HH({})))
 # --- admin plane: policy as code, content governance, audit, rollback ---
 check('policy seeded versioned', m.POL_VERSION>=1 and m.policy_versions())
 check('policy schema covers ops/security/quality', {s[1] for s in m.POLICY_SCHEMA}>={'Operations','Security','Quality / Contract'})
@@ -119,7 +126,7 @@ check('policy apply versions + takes effect', vid>_v0 and m.POL['operations']['r
 r=m.check_answer('The SecretProject launch is soon. Hello there friend.',(),'public')
 check('custom leak term enforced', 'SecretProject' not in r.answer)
 try:
- m.policy_apply({'security':{'admin_auth_required':False}},'bad','fp'); check('locked guardrail rejected',False)
+ m.policy_apply({'security':{'audit_enabled':False}},'bad','fp'); check('locked guardrail rejected',False)
 except ValueError: check('locked guardrail rejected',True)
 try:
  m.policy_apply({'operations':{'queue_public_max':999}},'bad','fp'); check('out of range rejected',False)
@@ -156,6 +163,7 @@ except ValueError:check('oversize content rejected',True)
 check('all content docs listed', set(m.CONTENT_DOCS)=={'SOUL.md','MEMORY.md','SKILLS.md','TASK.md','CURRICULUM.md','INSTRUCTIONS.md','MINDMAP.md'})
 check('audit records content changes', any(a['action']=='content.approve' for a in m.audit_list(50)))
 check('panel html one page toggles', 'Qwen Admin' in m.ADMIN_PANEL_HTML and 'switch' in m.ADMIN_PANEL_HTML and 'Review queue' in m.ADMIN_PANEL_HTML)
+check('panel testing no-login auto-load', 'Testing mode: no login' in m.ADMIN_PANEL_HTML and 'loadAll().catch' in m.ADMIN_PANEL_HTML)
 
 check('tailnet forwarded admin allowed with token', m.internal_call(HH({'X-Forwarded-For':'100.100.1.2'})))
 check('public forwarded admin blocked', not m.internal_call(HH({'X-Forwarded-For':'8.8.8.8'})))

@@ -10,12 +10,17 @@ rolled back. A small set of guardrails is locked and cannot be switched off.
 - Panel: `https://host.example.invalid:18089/admin/panel`
   (Tailscale only; the container port is bound to the mini computer itself,
   and Tailscale Serve publishes it only inside the tailnet.)
-- Login: paste the private token from Coolify environment variables
-  (`QWEN_PRIVATE_TOKEN` on the Qwen Internet Frontend service). The token is
-  kept only in the browser tab session, never saved to disk by the panel.
-- Public route: the panel and every admin API return "not found" when the
-  request arrives through the public proxy, and also when the token is
-  missing or wrong. Both checks must pass: private network call plus token.
+- Login: OFF while the owner tests (21 December 2026). The panel opens
+  straight away on Tailscale, no token box. To restore login, turn
+  "Admin authentication (login)" back on in the panel Security section and
+  Apply; the token box returns on next load (token from Coolify environment
+  variables, kept only in the browser tab session). The one-time testing
+  switch is Coolify env `QWEN_ADMIN_TESTING_NO_LOGIN=true`; it flipped the
+  policy toggle off once, as a versioned change, and restoring login in the
+  panel sticks across restarts.
+- Public route: the panel and every admin API return "not found" (404) when
+  the request arrives through the public proxy, login on or off. The private
+  network (Tailscale/internal) check always applies.
 
 ## The three coverage areas
 
@@ -31,7 +36,8 @@ Token key auth switch (prepared, off until owner enables), review queue
 on/off, checked-reasoning visibility, rate limits (chat, search, stream),
 body/message/history limits, extra boundary patterns (add or remove regex
 lines; invalid regex is rejected before saving), extra private leak terms.
-Locked: admin authentication, audit logging, public health minimising.
+Admin authentication (login) is an owner toggle, off only while testing.
+Locked: audit logging, public health minimising.
 
 ### 3. Administration and quality coverage
 Contract checker toggles (invented URLs, citation range, citation support,

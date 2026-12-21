@@ -48,8 +48,14 @@ def internal_call(headers):
   except Exception:pass
  return False
 def admin_ok(headers):
- # Admin only: private-network call + valid private token.
- return internal_call(headers) and token_valid(headers)
+ # Admin only: private-network (Tailscale/internal) call always required, so
+ # the public route stays 404. Token login is a policy toggle: owner turned
+ # it off while testing (2026-12-21); restore it any time with the
+ # 'Admin authentication' toggle in the panel Security section.
+ if not internal_call(headers):return False
+ pol=globals().get('POL') or {}
+ required=(pol.get('security') or {}).get('admin_auth_required',True)
+ return (not required) or token_valid(headers)
 
 
 # Priority single-generation queue: private (owner/PentAGI) jumps ahead of
@@ -85,8 +91,9 @@ PUBLIC_HOST=os.environ.get('QWEN_PUBLIC_HOST','example.invalid')
 # Every operational, security and quality knob lives in one versioned policy
 # document. The panel and API only edit this document; enforcement points in
 # this file read POL, so a toggle that is shown is a toggle that works.
-# Guardrails that can never be switched off (locked): admin authentication,
-# core unauthorised-harm boundary, audit logging, public health minimising.
+# Guardrails that can never be switched off (locked): core unauthorised-harm
+# boundary, audit logging, public health minimising. Admin authentication is
+# an owner toggle (off only while testing, Tailscale-private route only).
 # Policy and content changes are versioned in the data volume with audit
 # rows; rollback creates a new version copying an old one (history is never
 # rewritten). Export the policy JSON from the panel and commit it to Git to
@@ -109,7 +116,7 @@ POLICY_SCHEMA=[
  ('operations.search_source_limit','Operations','Search sources kept','int',1,8,False,'Maximum sources injected and cited.'),
  ('operations.source_text_chars_public','Operations','Source text chars (public)','int',200,4000,False,'Per-source text injected for public chat.'),
  ('operations.source_text_chars_pentagi','Operations','Source text chars (PentAGI)','int',200,8000,False,'Per-source text injected for PentAGI.'),
- ('security.admin_auth_required','Security','Admin authentication','bool',None,None,True,'Locked. Admin API always needs internal call plus private token.'),
+ ('security.admin_auth_required','Security','Admin authentication (login)','bool',None,None,False,'On: panel needs the private token. Off while testing: no login, but panel still only works on Tailscale and public route stays 404. Turn this back on to restore login.'),
  ('security.audit_enabled','Security','Audit logging','bool',None,None,True,'Locked. Every admin change is audited.'),
  ('security.health_detail_public','Security','Public health detail','bool',None,None,True,'Locked off. Public health stays minimised.'),
  ('security.token_auth_enabled','Security','Token key auth for chat','bool',None,None,False,'Prepared switch. Enable only after testing, owner decision.'),
@@ -291,6 +298,19 @@ def content_diff(name,new_content):
  return '\n'.join(diff[:400]) or '(no difference)'
 try:_load_policy()
 except Exception:pass
+def _apply_testing_no_login_once():
+ # One-time owner testing switch (Coolify env QWEN_ADMIN_TESTING_NO_LOGIN=true):
+ # flips admin login off as a normal versioned policy change, once only.
+ # Turning login back on in the panel afterwards sticks across restarts.
+ if os.environ.get('QWEN_ADMIN_TESTING_NO_LOGIN','').strip().lower() not in ('1','true','yes','on'):return
+ try:
+  c=db();row=c.execute("SELECT id FROM audit_log WHERE action='admin.login_testing_disable' LIMIT 1").fetchone();c.close()
+  if row:return
+  if POL['security'].get('admin_auth_required',True):
+   policy_apply({'security':{'admin_auth_required':False}},'Testing mode: admin login removed by owner request. Tailscale private only, public route still 404. Restore with the Admin authentication toggle.','system')
+  audit('system','admin.login_testing_disable','admin',{'reason':'owner testing, no login'})
+ except Exception:pass
+_apply_testing_no_login_once()
 
 ADMIN_PANEL_HTML=r'''<!doctype html><html lang="en" data-theme="light"><head><meta charset="utf-8">
 <link rel="icon" href="data:,"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Qwen Admin</title>
@@ -321,16 +341,16 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
 .pill{display:inline-block;border:1px solid var(--border);border-radius:99px;padding:2px 9px;font-size:13px}
 #msg{white-space:pre-wrap}.err{color:var(--bad)}@media(max-width:640px){main{padding:10px}section{padding:12px}.grid{grid-template-columns:minmax(0,1fr)}header input{flex:1;min-width:0!important}}
 </style></head><body>
-<header><h1>Qwen Admin</h1><span class="pill" id="statusPill">not connected</span>
+<header><h1>Qwen Admin</h1><span class="pill" id="statusPill">loading…</span><span class="pill" id="loginPill" hidden>Testing mode: no login · Tailscale only</span>
 <span class="grow"></span>
-<input id="token" type="password" placeholder="Private admin token" autocomplete="off" style="min-width:210px;flex:0 1 260px">
-<button id="connect">Connect</button>
+<input id="token" type="password" placeholder="Private admin token" autocomplete="off" style="min-width:210px;flex:0 1 260px" hidden>
+<button id="connect" hidden>Connect</button>
 <button class="ghost" id="theme" aria-label="Toggle light and dark">Dark</button></header>
 <main>
-<p class="muted" style="margin:0">Private panel. It only works on your Tailscale network with your private token. Every change is versioned and audited, and rollback never deletes history. Locked guardrails cannot be switched off: admin login, core unauthorised-harm boundary, audit log, and private health detail.</p>
+<p class="muted" style="margin:0">Private panel. It only works on your Tailscale network; the public route stays hidden (404). Login is off while you test — turn “Admin authentication (login)” back on in Security below to restore the token login. Every change is versioned and audited, and rollback never deletes history. Locked guardrails cannot be switched off: core unauthorised-harm boundary, audit log, and private health detail.</p>
 <div id="msg" role="status"></div>
 
-<section><h2>Status</h2><div id="status" class="muted">Connect to load live status.</div></section>
+<section><h2>Status</h2><div id="status" class="muted">Loading live status…</div></section>
 
 <section><h2>Policy as code</h2>
 <p class="muted">Toggles and numbers below are the live policy. Change, then Apply. Export copies the policy JSON so you can commit it to Git; Import applies a pasted policy as a new version.</p>
@@ -388,9 +408,9 @@ function table(rows,cols){if(!rows.length)return '<span class="muted">Nothing he
  rows.map(r=>'<tr>'+cols.map(c=>'<td>'+c[1](r)+'</td>').join('')+'</tr>').join('')+'</table></div>'}
 function when(ts){return ts?new Date(ts*1000).toLocaleString():'—'}
 async function loadAll(){
- const st=await api('/admin/status');$('statusPill').textContent='connected · policy v'+st.policy_version;
+ const st=await api('/admin/status');$('statusPill').textContent='connected · policy v'+st.policy_version;$('loginPill').hidden=!!st.admin_auth_required;$('token').hidden=true;$('connect').hidden=true;
  $('status').innerHTML=['Queue waiting: '+st.queue_waiting,'Circuit open: '+(st.circuit_open?'yes':'no'),
- 'Public chat: '+(st.public_enabled?'on':'off'),'Token auth: '+(st.token_auth_enabled?'on':'off'),
+ 'Public chat: '+(st.public_enabled?'on':'off'),'Admin login: '+(st.admin_auth_required?'on (token)':'off (testing)'),'Token auth: '+(st.token_auth_enabled?'on':'off'),
  'Review pending: '+st.review_pending,'Profile chars: '+Object.values(st.profile_files).reduce((a,b)=>a+b,0)].map(esc).join(' · ');
  const pol=await api('/admin/policy');policy=pol.policy;schema=pol.schema;renderPolicy();
  $('policyVersions').innerHTML=table(pol.versions,[['Version',r=>'v'+r.id],['When',r=>esc(when(r.created))],['Note',r=>esc(r.note)],['Source',r=>esc(r.source)],['',r=>'<button class="ghost" onclick="rollbackPolicy('+r.id+')">Rollback</button>']]);
@@ -427,7 +447,7 @@ async function propose(approve){try{const r=await api('/admin/content/propose',{
  if(approve)await api('/admin/content/approve',{method:'POST',body:JSON.stringify({id:r.id})});
  msg(approve?'Saved and approved.':'Proposal saved. Approve it below to publish.');await loadAll()}catch(e){msg(e.message,1)}}
 $('proposeDoc').onclick=()=>propose(false);$('proposeApproveDoc').onclick=()=>propose(true);
-if(tok()){$('token').value='';loadAll().catch(e=>msg(e.message,1))}
+loadAll().catch(e=>{$('token').hidden=false;$('connect').hidden=false;$('statusPill').textContent='login required';msg('Enter the private admin token to connect.',1)})
 </script></body></html>
 '''
 class QueueFull(RuntimeError):pass
@@ -1012,7 +1032,7 @@ class H(BaseHTTPRequestHandler):
    b=ADMIN_PANEL_HTML.encode();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','no-store');self.send_header('X-Frame-Options','DENY');self.end_headers();self.wfile.write(b)
   elif path=='/admin/status':
    if not admin_ok(self.headers):return self.send_json({'error':'not found'},404)
-   return self.send_json({'ok':True,'policy_version':POL_VERSION,'queue_waiting':queue_depth(),'circuit_open':time.time()<_cb['open_until'],'public_enabled':POL['operations']['public_enabled'],'pentagi_enabled':POL['operations']['pentagi_enabled'],'token_auth_enabled':POL['security']['token_auth_enabled'],'review_pending':len(review_list('pending',200)),'profile_files':load_profile()[1]})
+   return self.send_json({'ok':True,'policy_version':POL_VERSION,'queue_waiting':queue_depth(),'circuit_open':time.time()<_cb['open_until'],'public_enabled':POL['operations']['public_enabled'],'pentagi_enabled':POL['operations']['pentagi_enabled'],'token_auth_enabled':POL['security']['token_auth_enabled'],'admin_auth_required':POL['security'].get('admin_auth_required',True),'review_pending':len(review_list('pending',200)),'profile_files':load_profile()[1]})
   elif path=='/admin/policy':
    if not admin_ok(self.headers):return self.send_json({'error':'not found'},404)
    schema=[{'path':a,'section':b,'label':c,'type':d,'min':e,'max':f,'locked':g,'help':h} for a,b,c,d,e,f,g,h in POLICY_SCHEMA]

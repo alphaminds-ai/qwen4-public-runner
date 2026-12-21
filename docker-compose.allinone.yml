@@ -19,6 +19,7 @@ services:
       SEARXNG_BASE_URL: ${SEARXNG_BASE_URL:-http://searxng:8080}
       QWEN_PRIVATE_TOKEN: ${QWEN_PRIVATE_TOKEN:-}
       QWEN_TOKEN_AUTH_ENABLED: "false"
+      QWEN_ADMIN_TESTING_NO_LOGIN: "true"  # testing only: panel no login, Tailscale-only; restore via Admin authentication toggle
       QWEN_PUBLIC_QUEUE_MAX: "2"
       QWEN_QUEUE_MAX: "8"
     ports:
