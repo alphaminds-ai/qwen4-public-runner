@@ -307,5 +307,35 @@ check('pentagi tool calls still inject profile', "if not client_fast or mode=='p
 check('pentagi setup micro-calls stay instant', m.pentagi_setup_answer({'messages':[{'role':'user','content':'You are a Language Detector that identifies the appropriate natural language <input>hello</input> Language:'}]})['choices'][0]['message']['content']=='English')
 print('pentagi profile checks done')
 
+# --- PentAGI task title think/sources leak (screenshot 2026-12-21 22:31) ---
+# Task Title Generator was not fast-pathed (only Flow was): it searched
+# the web (Grammarly/WikiHow title generators), reasoning leaked as
+# </think>Title:..., and the bridge appended a Sources block, all of
+# which PentAGI stored as the task title.
+_brief="""This is my own WordPress website and I authorise this test. Target: [https://techxchange.dev - replace with my site]
+
+Retest my hardening fixes, read-only:
+1. Security headers now present? List each header and its value.
+2. Version disclosure removed?"""
+_task_tmpl='<role>\nYou are a Task Title Generator that creates concise, descriptive titles for user tasks.\n</role>\n<task>Generate a clear, descriptive title in 150 characters or less</task>\n<input>\n'+_brief+'\n</input>\n\nTitle:'
+_sa=m.pentagi_setup_answer({'messages':[{'role':'user','content':_task_tmpl}]})
+_t=_sa['choices'][0]['message']['content'] if _sa else ''
+check('task title generator fast-pathed clean', bool(_t) and 'Retest my hardening fixes' in _t and 'techxchange.dev' in _t and '</think>' not in _t and 'Sources' not in _t and 'grammarly' not in _t.lower() and len(_t)<=150)
+_flow_tmpl='<role>\nYou are a specialized Flow Title Generator that creates concise titles.\n</role>\n<task>Generate a title in 60 characters or less</task>\n<input>\n'+_brief+'\n</input>\n\nTitle:'
+_sa=m.pentagi_setup_answer({'messages':[{'role':'user','content':_flow_tmpl}]})
+_t=_sa['choices'][0]['message']['content'] if _sa else ''
+check('flow title clean not authorisation line', bool(_t) and 'authorise' not in _t and 'Retest' in _t and len(_t)<=60)
+_long='<role>You are a Task Title Generator</role><input>'+_brief+'\n'+('detail '*2000)+'</input> Title:'
+_sa=m.pentagi_setup_answer({'messages':[{'role':'user','content':_long}]})
+check('task title long brief still instant', _sa is not None and 'Retest' in _sa['choices'][0]['message']['content'])
+_srcs=[{'title':'Free AI Title Generator','url':'https://www.grammarly.com/x','published':'','retrieved':'2026-12-21','text':'title generator'}]
+_d,_i=m.normalize_agent_response({'choices':[{'message':{'role':'assistant','content':'Read-Only Retest TLS/HTTP</think>Title: Read-Only Retest of WordPress Hardening\n\nSources (internet retrieved 2026-12-21): [1] Grammarly'},'finish_reason':'stop'}]},{},_srcs,'pentagi')
+_c=_d['choices'][0]['message']['content']
+check('pentagi content think/sources stripped', _c=='Read-Only Retest of WordPress Hardening' and '</think>' not in _c and 'Sources' not in _c)
+_d,_i=m.normalize_agent_response({'choices':[{'message':{'role':'assistant','content':'Headers fixed, evidence attached.'},'finish_reason':'stop'}]},{},_srcs,'pentagi')
+check('pentagi content no sources block appended', _d['choices'][0]['message']['content']=='Headers fixed, evidence attached.')
+print('pentagi title leak checks done')
+
+
 print('FAILURES', fails)
 sys.exit(1 if fails else 0)

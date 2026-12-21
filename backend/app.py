@@ -840,6 +840,30 @@ def _completion(payload,content=None,tool_calls=None):
  return {'id':'chatcmpl-pentagi-setup','object':'chat.completion','created':int(time.time()),'model':payload.get('model','Qwen'),'choices':[{'index':0,'message':msg,'finish_reason':'tool_calls' if tool_calls else 'stop'}],'contract_state':'Known','pentagi_setup_fast_path':True}
 def _call_id():
  return 'call_'+''.join(secrets.choice('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789') for _ in range(24))
+def _title_from_input(raw,limit):
+ # Deterministic clean title from the user's own input. Template briefs
+ # start with authorisation/target lines; the first substantive line is
+ # the real objective (e.g. "Retest my hardening fixes, read-only:").
+ raw=raw or ''
+ host=''
+ m=re.search(r'https?://([A-Za-z0-9.-]+)',raw)
+ if m and 'example.com' not in m.group(1):host=m.group(1)
+ skip=re.compile(r'(authoris|authoriz|my own|target\s*:|replace with|^rules\s*:|^report\s*:|^https?://|^\[https?://)',re.I)
+ title=''
+ for line in raw.splitlines():
+  line=' '.join(line.split()).strip(' -*#')
+  if not line or skip.search(line):continue
+  line=re.sub(r'^\d+[.)]\s*','',line)
+  line=re.sub(r'\[[^\]]*\]','',line).strip(' :,-')
+  if len(line)>=8:title=line;break
+ if not title:
+  title=' '.join(raw.split())[:limit].strip() or 'PentAGI flow'
+ title=title.rstrip(' :,.')
+ if host and host not in title and len(title)+len(host)+3<=limit:
+  title=f'{title} — {host}'
+ if len(title)>limit:
+  title=title[:limit].rsplit(' ',1)[0].rstrip(' :,.') or title[:limit]
+ return title or 'PentAGI flow'
 def pentagi_setup_answer(payload):
  # PentAGI setup micro-calls (image/language/title/tool-id) have a 2-minute
  # bound in PentAGI. Routing them through search + 8192 thinking tokens
@@ -856,18 +880,24 @@ def pentagi_setup_answer(payload):
  # no tools. Anything else is a real agent call: never fast-path it.
  msgs=[m for m in (payload.get('messages') or []) if isinstance(m,dict)]
  if len(msgs)>2 or any(m.get('role') not in ('system','user') for m in msgs):return None
- if len(text)>6000:return None
  head=text[:400]
+ # Task Title Generator was NOT fast-pathed (only Flow was), so the
+ # 2026-12-21 automation task title went through web search and the
+ # bridge appended Sources + leaked </think> into the stored title.
+ # Title calls are single-turn with the marker at the very start, so
+ # they stay instant even when the brief itself is long.
+ if 'Task Title Generator' in head or 'Flow Title Generator' in head:
+  m=re.search(r'<input>\s*(.*?)\s*</input>',text,re.S)
+  n=re.search(r'in (\d+) characters or less',head+text[:800])
+  limit=int(n.group(1)) if n else (150 if 'Task Title Generator' in head else 60)
+  limit=max(10,min(limit,150))
+  return _completion(payload,_title_from_input(m.group(1) if m else '',limit))
+ if len(text)>6000:return None
  if 'Docker Image Selector' in head:
   m=re.search(r'default to `([^`]+)`',text)
   return _completion(payload,(m.group(1).strip().lower() if m else 'vxcontrol/kali-linux'))
  if 'Language Detector' in head and 'natural language' in head:
   return _completion(payload,'English')
- if 'Flow Title Generator' in head:
-  m=re.search(r'<input>\s*(.*?)\s*</input>',text,re.S)
-  raw=' '.join((m.group(1) if m else 'PentAGI flow').split())
-  title=raw[:60].rstrip(' .') or 'PentAGI flow'
-  return _completion(payload,title)
  if 'Pattern Analysis Expert' in head and 'tool call ID samples' in text:
   name,props=_tool_spec(payload)
   if not name:
@@ -1253,6 +1283,14 @@ def normalize_agent_response(data,payload,sources,mode):
  if isinstance(content,list):
   content=' '.join(x.get('text','') for x in content if isinstance(x,dict) and isinstance(x.get('text'),str))
  if not isinstance(content,str):content=''
+ # Reasoning must never leak into stored agent text (task titles,
+ # subtasks, reports): drop <think>...</think> and anything before a
+ # stray </think>, and drop any echoed Sources block on this route.
+ if content and mode=='pentagi':
+  content=re.sub(r'<think>.*?</think>','',content,flags=re.S)
+  if '</think>' in content:content=content.rsplit('</think>',1)[1]
+  content=content.split('\n\nSources (internet retrieved')[0].strip()
+  content=re.sub(r'^(Title|Task)\s*:\s*','',content)
  if tcs:
   # Tool-call turn: content may legitimately be empty. Never replace it
   # with a checker Unknown message (that confused the agent loop).
@@ -1261,7 +1299,11 @@ def normalize_agent_response(data,payload,sources,mode):
   if mode=='pentagi':
    # Internal owner route: the public sentence checker removes numeric
    # claims and would mangle agent reports/tool instructions.
-   msg['content']=content+(sources_block(sources) if sources else '')
+   # No appended Sources block on the PentAGI route: PentAGI stores
+   # this content as task/subtask titles and reports, so the block
+   # polluted them (2026-12-21 screenshot). Sources already ground
+   # the system prompt; public chat keeps its citation block.
+   msg['content']=content
    data['contract_state']='Known'
   else:
    res=check_answer(content,to_source_refs(sources),mode)
@@ -1269,7 +1311,8 @@ def normalize_agent_response(data,payload,sources,mode):
    data['contract_state']=res.state.value;data['contract_violations']=res.violations
   if ch.get('finish_reason') not in ('stop','length'):ch['finish_reason']='stop'
  elif reasoning.strip():
-  clean=re.sub(r'</?think>','',reasoning).strip()
+  clean=reasoning.rsplit('</think>',1)[-1] if '</think>' in reasoning else re.sub(r'</?think>','',reasoning)
+  clean=clean.strip()
   msg['content']=clean[-4000:];ch['finish_reason']='stop';info['rescued_reasoning']=True
  else:
   msg['content']='';ch['finish_reason']='stop';info['empty']=True
