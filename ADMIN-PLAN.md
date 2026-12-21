@@ -1,0 +1,93 @@
+# Qwen admin plan — policy as code, one private panel, full coverage
+
+Plain English: one private page where the owner can see and change how Qwen
+behaves, without editing code and without redeploying. Every change is a new
+version, every change is written in the audit log, and any old version can be
+rolled back. A small set of guardrails is locked and cannot be switched off.
+
+## How to reach it
+
+- Panel: `https://host.example.invalid:18089/admin/panel`
+  (Tailscale only; the container port is bound to the mini computer itself,
+  and Tailscale Serve publishes it only inside the tailnet.)
+- Login: paste the private token from Coolify environment variables
+  (`QWEN_PRIVATE_TOKEN` on the Qwen Internet Frontend service). The token is
+  kept only in the browser tab session, never saved to disk by the panel.
+- Public route: the panel and every admin API return "not found" when the
+  request arrives through the public proxy, and also when the token is
+  missing or wrong. Both checks must pass: private network call plus token.
+
+## The three coverage areas
+
+### 1. Operational coverage
+Public chat on/off with maintenance message, PentAGI bridge on/off, public
+and PentAGI search on/off, queue sizes, thinking budgets (public, deep,
+PentAGI), answer caps, search source count and source text size. Status
+section shows queue, circuit breaker, review pending count, policy version
+and profile size, live.
+
+### 2. Security tuning coverage
+Token key auth switch (prepared, off until owner enables), review queue
+on/off, checked-reasoning visibility, rate limits (chat, search, stream),
+body/message/history limits, extra boundary patterns (add or remove regex
+lines; invalid regex is rejected before saving), extra private leak terms.
+Locked: admin authentication, audit logging, public health minimising.
+
+### 3. Administration and quality coverage
+Contract checker toggles (invented URLs, citation range, citation support,
+numeric claims, private leaks, false claims, citation proof), unknown and
+lab-redirect messages, and per-file prompt injection switches for SOUL,
+MEMORY, SKILLS, TASK and CURRICULUM. Locked: the core unauthorised-harm
+boundary. Lab teaching always continues; unauthorised harm redirects to the
+lab equivalent and queues for owner review. The lab redirect message cannot
+be saved unless it still teaches the lab equivalent.
+
+## Mind content governance
+
+Documents: SOUL.md, MEMORY.md, SKILLS.md, TASK.md, CURRICULUM.md,
+INSTRUCTIONS.md, MINDMAP.md. For each: edit in the panel, view a line diff
+against the live version, save as a proposal (not live), approve to publish,
+reject to discard, or roll back to any earlier version. Approved profile
+content is injected into the public prompt immediately, no redeploy.
+Guardrails on save and approve: no secrets, no private owner terms in public
+profile files, each file at most 12,000 characters, public profile total at
+most 9,000 characters for speed.
+
+## Policy as code and versioning
+
+- `policy.json` in this repo is the code form of the default policy.
+- Panel Apply creates a new numbered policy version in the data volume with
+  note, hash, actor fingerprint and source (panel, import, rollback, seed).
+- Export copies the live policy JSON; commit it to Git to make Git the
+  long-term record. Import applies a pasted policy as a new version after
+  the same validation (unknown keys, wrong types, out-of-range numbers,
+  invalid regex and locked-guardrail changes are all rejected).
+- Rollback never rewrites history: it creates a new version copying the old
+  one. Content rollback works the same way by re-approving an old version.
+- Audit log records policy apply, content propose/approve/reject/rollback
+  and review-queue decisions, with time and actor fingerprint. It cannot be
+  switched off.
+
+## Review queue
+
+Unauthorised-harm requests are answered with lab teaching and stored pending.
+The panel lists them; owner can approve lab teaching or dismiss. Decisions
+are audited. Public visitors can never see or touch the queue.
+
+## What is deliberately not in the panel
+
+Model weights, graphics settings, container resources, Coolify and Traefik
+routing, and secrets. Those stay in Coolify/Git where they belong; the panel
+never displays or accepts a secret value. Token auth enabling is a policy
+toggle, but the token value itself only ever lives in Coolify environment
+variables.
+
+## Verification
+
+`backend/test_contract.py` covers contract traps plus admin plane: schema
+coverage across operations/security/quality, apply takes effect, custom leak
+term and boundary pattern enforcement, locked guardrail rejection, range,
+unknown-key and invalid-regex rejection, policy rollback, proposal not live
+until approved, diff, approve, reject, secret and oversize content
+rejection, audit rows, and panel presence. Panel is screenshot-tested with
+Playwright at mobile and desktop sizes, light and dark.

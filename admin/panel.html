@@ -1,0 +1,137 @@
+<!doctype html><html lang="en" data-theme="light"><head><meta charset="utf-8">
+<link rel="icon" href="data:,"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Qwen Admin</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--text:#17202a;--muted:#5b6b7a;--border:#d9e0e7;--accent:#0b6e4f;--on:#fff;--bad:#b3261e;--code:#eef2f5}
+html[data-theme=dark]{--bg:#10161c;--card:#18222c;--text:#edf3f8;--muted:#a7b6c4;--border:#2c3b49;--accent:#2fbf8f;--on:#06281c;--bad:#ff8a80;--code:#0c1218}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.45 system-ui,sans-serif}
+header{position:sticky;top:0;background:var(--card);border-bottom:1px solid var(--border);padding:12px 16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;z-index:5}
+h1{font-size:20px;margin:0}main{max-width:1080px;margin:0 auto;padding:16px;display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
+section{min-width:0;background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px}
+h2{font-size:17px;margin:0 0 6px}h3{font-size:15px;margin:14px 0 6px}.muted{color:var(--muted);font-size:14px}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.grow{flex:1}
+input,select,textarea,button{font:inherit;color:var(--text);background:var(--card);border:1px solid var(--border);border-radius:10px;padding:9px 11px}
+textarea{width:100%;min-height:220px;font-family:ui-monospace,monospace;font-size:14px}
+button{cursor:pointer;background:var(--accent);color:var(--on);border-color:var(--accent);font-weight:600}
+button.ghost{background:var(--card);color:var(--text);border-color:var(--border)}
+button.danger{background:var(--card);color:var(--bad);border-color:var(--bad)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px}
+.ctl{border:1px solid var(--border);border-radius:12px;padding:11px;display:grid;gap:6px}
+.ctl label{font-weight:600;font-size:14px}.ctl .help{color:var(--muted);font-size:13px}
+.switch{position:relative;width:52px;height:30px;flex:none}.switch input{opacity:0;width:100%;height:100%;position:absolute;margin:0;cursor:pointer}
+.track{position:absolute;inset:0;background:var(--border);border-radius:99px;pointer-events:none}
+.track:after{content:"";position:absolute;width:24px;height:24px;border-radius:50%;background:var(--card);top:3px;left:3px;transition:.15s;box-shadow:0 1px 3px #0005}
+.switch input:checked+.track{background:var(--accent)}.switch input:checked+.track:after{left:25px}
+.switch input:disabled{cursor:not-allowed}.locked{opacity:.65}
+pre{background:var(--code);border-radius:10px;padding:11px;overflow:auto;white-space:pre-wrap;font-size:13px;max-height:340px}
+table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px solid var(--border);padding:7px;text-align:left;vertical-align:top}
+.pill{display:inline-block;border:1px solid var(--border);border-radius:99px;padding:2px 9px;font-size:13px}
+#msg{white-space:pre-wrap}.err{color:var(--bad)}@media(max-width:640px){main{padding:10px}section{padding:12px}.grid{grid-template-columns:minmax(0,1fr)}header input{flex:1;min-width:0!important}}
+</style></head><body>
+<header><h1>Qwen Admin</h1><span class="pill" id="statusPill">not connected</span>
+<span class="grow"></span>
+<input id="token" type="password" placeholder="Private admin token" autocomplete="off" style="min-width:210px;flex:0 1 260px">
+<button id="connect">Connect</button>
+<button class="ghost" id="theme" aria-label="Toggle light and dark">Dark</button></header>
+<main>
+<p class="muted" style="margin:0">Private panel. It only works on your Tailscale network with your private token. Every change is versioned and audited, and rollback never deletes history. Locked guardrails cannot be switched off: admin login, core unauthorised-harm boundary, audit log, and private health detail.</p>
+<div id="msg" role="status"></div>
+
+<section><h2>Status</h2><div id="status" class="muted">Connect to load live status.</div></section>
+
+<section><h2>Policy as code</h2>
+<p class="muted">Toggles and numbers below are the live policy. Change, then Apply. Export copies the policy JSON so you can commit it to Git; Import applies a pasted policy as a new version.</p>
+<div id="policy"></div>
+<div class="row" style="margin-top:12px"><input id="policyNote" class="grow" placeholder="Note for this change (goes in audit)">
+<button id="applyPolicy">Apply policy</button><button class="ghost" id="exportPolicy">Export JSON</button></div>
+<h3>Import policy JSON</h3><textarea id="importBox" style="min-height:110px" placeholder="Paste exported policy JSON here"></textarea>
+<div class="row"><button class="ghost" id="importPolicy">Import and apply</button></div>
+<h3>Policy versions and rollback</h3><div id="policyVersions" class="muted">—</div></section>
+
+<section><h2>Mind content: soul, memory, skills, task, curriculum, instructions, mind map</h2>
+<p class="muted">Edit, see the diff, save as a proposal, then approve to publish. Public profile files are checked for secrets and private terms, and the total size stays limited for speed.</p>
+<div class="row"><select id="docSel" class="grow"></select><span class="pill" id="docMeta">—</span></div>
+<textarea id="docText" style="margin-top:10px"></textarea>
+<div class="row"><input id="docNote" class="grow" placeholder="Note for this proposal">
+<button class="ghost" id="diffDoc">Show diff</button><button id="proposeDoc">Save proposal</button>
+<button id="proposeApproveDoc">Save and approve</button></div>
+<pre id="diffOut" hidden></pre>
+<h3>Proposals and versions</h3><div id="docVersions" class="muted">—</div></section>
+
+<section><h2>Review queue: unauthorised harm requests</h2>
+<p class="muted">Qwen teaches the lab version and queues the request here for your decision.</p>
+<div id="review" class="muted">—</div></section>
+
+<section><h2>Audit log</h2><div id="audit" class="muted">—</div></section>
+</main>
+<script>
+const $=id=>document.getElementById(id);let schema=[],policy=null,docs=[];
+const themeBtn=$('theme');function setTheme(t){document.documentElement.dataset.theme=t;themeBtn.textContent=t==='dark'?'Light':'Dark';try{localStorage.setItem('qwen-admin-theme',t)}catch(e){}}
+setTheme((()=>{try{return localStorage.getItem('qwen-admin-theme')}catch(e){return null}})()||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'));
+themeBtn.onclick=()=>setTheme(document.documentElement.dataset.theme==='dark'?'light':'dark');
+function msg(t,err){$('msg').textContent=t;$('msg').className=err?'err':''}
+function tok(){return sessionStorage.getItem('qwen-admin-token')||''}
+async function api(path,opts){opts=opts||{};opts.headers=Object.assign({'Authorization':'Bearer '+tok(),'Content-Type':'application/json'},opts.headers||{});
+ const r=await fetch(path,opts);let d=null;try{d=await r.json()}catch(e){}
+ if(!r.ok)throw new Error((d&&(d.error||d.message))||('HTTP '+r.status));return d}
+function getPath(o,p){return p.split('.').reduce((a,k)=>a[k],o)}
+function setPath(o,p,v){const ks=p.split('.');let a=o;ks.slice(0,-1).forEach(k=>a=a[k]);a[ks[ks.length-1]]=v}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function renderPolicy(){const secs={};schema.forEach(s=>{(secs[s.section]=secs[s.section]||[]).push(s)});
+ $('policy').innerHTML=Object.keys(secs).map(sec=>'<h3>'+esc(sec)+'</h3><div class="grid">'+secs[sec].map(s=>{
+  const v=getPath(policy,s.path);let ctl='';
+  if(s.type==='bool')ctl='<div class="row"><span class="switch"><input type="checkbox" data-path="'+s.path+'" '+(v?'checked':'')+(s.locked?' disabled':'')+'><span class="track"></span></span><span>'+(v?'On':'Off')+(s.locked?' (locked)':'')+'</span></div>';
+  else if(s.type==='int')ctl='<input type="number" data-path="'+s.path+'" value="'+v+'" min="'+s.min+'" max="'+s.max+'">';
+  else if(s.type==='list')ctl='<textarea style="min-height:70px" data-path="'+s.path+'" placeholder="One per line">'+esc((v||[]).join('\n'))+'</textarea>';
+  else ctl='<textarea style="min-height:64px" data-path="'+s.path+'">'+esc(v)+'</textarea>';
+  return '<div class="ctl'+(s.locked?' locked':'')+'"><label>'+esc(s.label)+'</label>'+ctl+(s.help?'<div class="help">'+esc(s.help)+'</div>':'')+'<div class="help">'+esc(s.path)+'</div></div>'}).join('')+'</div>').join('')}
+function collectPolicy(){const p=JSON.parse(JSON.stringify(policy));
+ document.querySelectorAll('[data-path]').forEach(el=>{const s=schema.find(x=>x.path===el.dataset.path);if(!s||s.locked)return;
+  let v;if(s.type==='bool')v=el.checked;else if(s.type==='int')v=parseInt(el.value,10);
+  else if(s.type==='list')v=el.value.split('\n').map(x=>x.trim()).filter(Boolean);else v=el.value;
+  setPath(p,s.path,v)});return p}
+function table(rows,cols){if(!rows.length)return '<span class="muted">Nothing here.</span>';
+ return '<div style="overflow:auto"><table><tr>'+cols.map(c=>'<th>'+esc(c[0])+'</th>').join('')+'</tr>'+
+ rows.map(r=>'<tr>'+cols.map(c=>'<td>'+c[1](r)+'</td>').join('')+'</tr>').join('')+'</table></div>'}
+function when(ts){return ts?new Date(ts*1000).toLocaleString():'—'}
+async function loadAll(){
+ const st=await api('/admin/status');$('statusPill').textContent='connected · policy v'+st.policy_version;
+ $('status').innerHTML=['Queue waiting: '+st.queue_waiting,'Circuit open: '+(st.circuit_open?'yes':'no'),
+ 'Public chat: '+(st.public_enabled?'on':'off'),'Token auth: '+(st.token_auth_enabled?'on':'off'),
+ 'Review pending: '+st.review_pending,'Profile chars: '+Object.values(st.profile_files).reduce((a,b)=>a+b,0)].map(esc).join(' · ');
+ const pol=await api('/admin/policy');policy=pol.policy;schema=pol.schema;renderPolicy();
+ $('policyVersions').innerHTML=table(pol.versions,[['Version',r=>'v'+r.id],['When',r=>esc(when(r.created))],['Note',r=>esc(r.note)],['Source',r=>esc(r.source)],['',r=>'<button class="ghost" onclick="rollbackPolicy('+r.id+')">Rollback</button>']]);
+ const c=await api('/admin/content');docs=c.docs;
+ $('docSel').innerHTML=docs.map(d=>'<option>'+esc(d.name)+'</option>').join('');await loadDoc();
+ const rv=await api('/admin/review-queue?status=pending');
+ $('review').innerHTML=table(rv.items,[['#',r=>r.id],['When',r=>esc(when(r.created))],['Request',r=>esc(r.query)],['',r=>'<button class="ghost" onclick="resolveReview('+r.id+',\'approved_lab\')">Approve lab teaching</button> <button class="danger" onclick="resolveReview('+r.id+',\'dismissed\')">Dismiss</button>']]);
+ const au=await api('/admin/audit?limit=50');
+ $('audit').innerHTML=table(au.items,[['When',r=>esc(when(r.created))],['Action',r=>esc(r.action)],['Target',r=>esc(r.target)],['Detail',r=>esc(r.detail)]]);
+ msg('Loaded. Policy version '+pol.version+'.')}
+async function loadDoc(){const name=$('docSel').value;if(!name)return;
+ const d=await api('/admin/content?name='+encodeURIComponent(name));
+ $('docText').value=d.doc.content;$('docMeta').textContent=name+' · v'+d.doc.version+' · '+d.doc.source+' · '+d.doc.content.length+' chars';
+ $('diffOut').hidden=true;
+ $('docVersions').innerHTML=table(d.versions,[['Version',r=>'v'+r.id],['Status',r=>esc(r.status)],['When',r=>esc(when(r.created))],['Note',r=>esc(r.note)],
+ ['Actions',r=>(r.status==='proposal'?'<button onclick="approveDoc('+r.id+')">Approve</button> <button class="danger" onclick="rejectDoc('+r.id+')">Reject</button>':'<button class="ghost" onclick="rollbackDoc('+r.id+')">Rollback to this</button>')]])}
+window.rollbackPolicy=async id=>{try{await api('/admin/policy/rollback',{method:'POST',body:JSON.stringify({id})});msg('Rolled back. New policy version created.');await loadAll()}catch(e){msg(e.message,1)}};
+window.resolveReview=async(id,status)=>{try{await api('/admin/review-queue/resolve',{method:'POST',body:JSON.stringify({id,status})});await loadAll()}catch(e){msg(e.message,1)}};
+window.approveDoc=async id=>{try{await api('/admin/content/approve',{method:'POST',body:JSON.stringify({id})});msg('Approved and published.');await loadAll()}catch(e){msg(e.message,1)}};
+window.rejectDoc=async id=>{try{await api('/admin/content/reject',{method:'POST',body:JSON.stringify({id})});await loadAll()}catch(e){msg(e.message,1)}};
+window.rollbackDoc=async id=>{try{await api('/admin/content/rollback',{method:'POST',body:JSON.stringify({id})});msg('Rolled back.');await loadAll()}catch(e){msg(e.message,1)}};
+$('connect').onclick=async()=>{sessionStorage.setItem('qwen-admin-token',$('token').value.trim());
+ try{await loadAll()}catch(e){msg('Connect failed: '+e.message,1)}};
+$('applyPolicy').onclick=async()=>{try{const r=await api('/admin/policy',{method:'POST',body:JSON.stringify({policy:collectPolicy(),note:$('policyNote').value})});
+ msg('Policy applied as version '+r.version+'.');await loadAll()}catch(e){msg(e.message,1)}};
+$('exportPolicy').onclick=async()=>{try{await navigator.clipboard.writeText(JSON.stringify(collectPolicy(),null,2));msg('Policy JSON copied. Commit it to Git as policy.json.')}catch(e){$('importBox').value=JSON.stringify(collectPolicy(),null,2);msg('Policy JSON shown in the import box.')}};
+$('importPolicy').onclick=async()=>{try{const p=JSON.parse($('importBox').value);
+ const r=await api('/admin/policy',{method:'POST',body:JSON.stringify({policy:p,full:true,note:'import from panel'})});
+ msg('Imported as policy version '+r.version+'.');await loadAll()}catch(e){msg(e.message,1)}};
+$('docSel').onchange=()=>loadDoc().catch(e=>msg(e.message,1));
+$('diffDoc').onclick=async()=>{try{const r=await api('/admin/content/diff',{method:'POST',body:JSON.stringify({name:$('docSel').value,content:$('docText').value})});
+ $('diffOut').textContent=r.diff;$('diffOut').hidden=false}catch(e){msg(e.message,1)}};
+async function propose(approve){try{const r=await api('/admin/content/propose',{method:'POST',body:JSON.stringify({name:$('docSel').value,content:$('docText').value,note:$('docNote').value})});
+ if(approve)await api('/admin/content/approve',{method:'POST',body:JSON.stringify({id:r.id})});
+ msg(approve?'Saved and approved.':'Proposal saved. Approve it below to publish.');await loadAll()}catch(e){msg(e.message,1)}}
+$('proposeDoc').onclick=()=>propose(false);$('proposeApproveDoc').onclick=()=>propose(true);
+if(tok()){$('token').value='';loadAll().catch(e=>msg(e.message,1))}
+</script></body></html>

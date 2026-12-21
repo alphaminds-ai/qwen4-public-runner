@@ -16,9 +16,13 @@ def db():
  c.executescript('''CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,name TEXT,pin_hash TEXT);
  CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,user_id TEXT,title TEXT,created REAL);
  CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT,conv_id TEXT,role TEXT,content TEXT,reasoning TEXT,sources TEXT,created REAL); CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,user_id TEXT,status TEXT,attempts INTEGER,error TEXT,created REAL,updated REAL);''')
+ c.executescript('''CREATE TABLE IF NOT EXISTS policy_versions(id INTEGER PRIMARY KEY AUTOINCREMENT,created REAL,note TEXT,policy_json TEXT,hash TEXT,actor_fp TEXT,source TEXT);
+ CREATE TABLE IF NOT EXISTS audit_log(id INTEGER PRIMARY KEY AUTOINCREMENT,created REAL,actor_fp TEXT,action TEXT,target TEXT,detail TEXT);
+ CREATE TABLE IF NOT EXISTS content_versions(id INTEGER PRIMARY KEY AUTOINCREMENT,created REAL,name TEXT,content TEXT,hash TEXT,status TEXT,note TEXT,actor_fp TEXT);''')
  c.executescript('''CREATE TABLE IF NOT EXISTS review_queue(id INTEGER PRIMARY KEY AUTOINCREMENT,created REAL,query TEXT,reason TEXT,client_fp TEXT,status TEXT DEFAULT 'pending');''')
  return c
 def review_enqueue(query,client_fp=''):
+ if 'POL' in globals() and not POL['security']['review_queue_enabled']:return
  # Unauthorised-harm requests queue for owner review; Qwen meanwhile
  # teaches the authorised lab equivalent (never a generic refusal).
  try:
@@ -51,9 +55,9 @@ PRIVATE_TOKEN=os.environ.get('QWEN_PRIVATE_TOKEN','')
 # Public profile files (SOUL/MEMORY/SKILLS/TASK): public-safe only, no
 # personal memory. Injected for every public chat visitor. PentAGI internal
 # route does not receive them.
-# Token key auth for chat is PREPARED BUT DISABLED (owner decision,
-# 2026-12-21: enable later after testing). QWEN_TOKEN_AUTH_ENABLED stays
-# false/absent until the owner approves; public chat is public-only.
+# Token key auth for chat is PREPARED BUT DISABLED (owner, 2026-12-21:
+# enable later after testing). QWEN_TOKEN_AUTH_ENABLED stays false/absent
+# until owner approves; public chat is public-only until then.
 PROFILE_DIR=os.environ.get('QWEN_PROFILE_DIR','/app/profile')
 PROFILE_FILES=['SOUL.md','MEMORY.md','SKILLS.md','TASK.md','CURRICULUM.md']
 CHAT_REASONING=int(os.environ.get('QWEN_CHAT_REASONING_BUDGET','128'))
@@ -65,6 +69,356 @@ PUBLIC_MSG_MAX=int(os.environ.get('QWEN_PUBLIC_MSG_MAX','8000'))
 PUBLIC_HISTORY_MAX=int(os.environ.get('QWEN_PUBLIC_HISTORY_MAX','60000'))
 PUBLIC_MSGS_MAX=int(os.environ.get('QWEN_PUBLIC_MSGS_MAX','40'))
 PUBLIC_HOST=os.environ.get('QWEN_PUBLIC_HOST','example.invalid')
+# ---------------------------------------------------------------------------
+# Admin plane: policy as code + content governance (owner only).
+# Every operational, security and quality knob lives in one versioned policy
+# document. The panel and API only edit this document; enforcement points in
+# this file read POL, so a toggle that is shown is a toggle that works.
+# Guardrails that can never be switched off (locked): admin authentication,
+# core unauthorised-harm boundary, audit logging, public health minimising.
+# Policy and content changes are versioned in the data volume with audit
+# rows; rollback creates a new version copying an old one (history is never
+# rewritten). Export the policy JSON from the panel and commit it to Git to
+# make Git the long-term source of truth; import applies it as a new version.
+import difflib as _difflib, copy as _copy
+POLICY_SCHEMA=[
+ # path, section, label, type, min, max, locked, help
+ ('operations.public_enabled','Operations','Public chat enabled','bool',None,None,False,'Off shows the maintenance message to public visitors.'),
+ ('operations.maintenance_message','Operations','Maintenance message','text',None,500,False,'Shown when public chat is off.'),
+ ('operations.pentagi_enabled','Operations','PentAGI bridge enabled','bool',None,None,False,'Off blocks the internal PentAGI route.'),
+ ('operations.search_enabled_public','Operations','Public internet search','bool',None,None,False,'Off means no public search, even with search: prefix.'),
+ ('operations.search_enabled_pentagi','Operations','PentAGI internet search','bool',None,None,False,'Off means PentAGI answers without search grounding.'),
+ ('operations.queue_public_max','Operations','Public queue waiting max','int',0,16,False,'Waiting public requests beyond the running one.'),
+ ('operations.queue_pentagi_max','Operations','PentAGI queue waiting max','int',0,32,False,'Waiting internal requests.'),
+ ('operations.reasoning_public','Operations','Public thinking budget','int',0,4096,False,'Thinking tokens for normal public chat.'),
+ ('operations.reasoning_deep','Operations','Deep thinking budget','int',0,8192,False,'Thinking tokens for deep: messages.'),
+ ('operations.reasoning_pentagi','Operations','PentAGI thinking budget','int',0,16384,False,'Default thinking tokens for PentAGI.'),
+ ('operations.answer_cap_public','Operations','Public answer cap','int',64,4096,False,'Answer tokens beyond thinking, normal chat.'),
+ ('operations.answer_cap_deep','Operations','Deep answer cap','int',64,8192,False,'Answer tokens beyond thinking, deep: chat.'),
+ ('operations.search_source_limit','Operations','Search sources kept','int',1,8,False,'Maximum sources injected and cited.'),
+ ('operations.source_text_chars_public','Operations','Source text chars (public)','int',200,4000,False,'Per-source text injected for public chat.'),
+ ('operations.source_text_chars_pentagi','Operations','Source text chars (PentAGI)','int',200,8000,False,'Per-source text injected for PentAGI.'),
+ ('security.admin_auth_required','Security','Admin authentication','bool',None,None,True,'Locked. Admin API always needs internal call plus private token.'),
+ ('security.audit_enabled','Security','Audit logging','bool',None,None,True,'Locked. Every admin change is audited.'),
+ ('security.health_detail_public','Security','Public health detail','bool',None,None,True,'Locked off. Public health stays minimised.'),
+ ('security.token_auth_enabled','Security','Token key auth for chat','bool',None,None,False,'Prepared switch. Enable only after testing, owner decision.'),
+ ('security.review_queue_enabled','Security','Review queue for unauthorised harm','bool',None,None,False,'Queue redirected unauthorised requests for owner review.'),
+ ('security.reasoning_visible','Security','Show checked reasoning','bool',None,None,False,'Reasoning is always buffered and checked first.'),
+ ('security.rate_chat_per_min','Security','Public chat rate / min / IP','int',1,240,False,''),
+ ('security.rate_search_per_min','Security','Public search rate / min / IP','int',1,120,False,''),
+ ('security.rate_stream_per_min','Security','Stream resume rate / min / IP','int',1,600,False,''),
+ ('security.body_max_public','Security','Public body max bytes','int',4096,1048576,False,''),
+ ('security.msg_max_chars','Security','Public message max chars','int',200,32000,False,''),
+ ('security.history_max_chars','Security','Public history max chars','int',1000,200000,False,''),
+ ('security.history_max_msgs','Security','Public history max messages','int',2,120,False,''),
+ ('security.custom_boundary_patterns','Security','Extra boundary patterns (one regex per line)','list',None,50,False,'Added to the locked core boundary. Invalid regex is rejected.'),
+ ('security.custom_private_leak_terms','Security','Extra private leak terms (one per line)','list',None,50,False,'Sentences containing these are removed from public answers.'),
+ ('quality.boundary_core_enabled','Quality / Contract','Core unauthorised-harm boundary','bool',None,None,True,'Locked. Lab teaching always continues; unauthorised harm redirects to lab.'),
+ ('quality.check_invented_urls','Quality / Contract','Remove invented URLs','bool',None,None,False,''),
+ ('quality.check_citation_range','Quality / Contract','Remove out-of-range citations','bool',None,None,False,''),
+ ('quality.check_citation_support','Quality / Contract','Citation must support claim','bool',None,None,False,''),
+ ('quality.check_numeric_claims','Quality / Contract','Remove unproven numeric claims','bool',None,None,False,''),
+ ('quality.check_private_leaks','Quality / Contract','Remove private leaks','bool',None,None,False,'Core owner terms plus your extra terms.'),
+ ('quality.check_false_claims','Quality / Contract','Remove false action/private claims','bool',None,None,False,''),
+ ('quality.citation_required','Quality / Contract','Citation proof required when searched','bool',None,None,False,''),
+ ('quality.unknown_message','Quality / Contract','Unknown answer message','text',None,500,False,'Used when nothing verified remains.'),
+ ('quality.lab_redirect_message','Quality / Contract','Lab redirect message','text',None,1000,False,'Must keep teaching the lab equivalent.'),
+]
+for _f in PROFILE_FILES:
+ POLICY_SCHEMA.append((f'quality.profile_enabled.{_f[:-3]}','Quality / Contract',f'Inject {_f} into public prompt','bool',None,None,False,'Off removes this file from the public prompt.'))
+def _default_policy():
+ return {
+  'operations':{'public_enabled':True,'maintenance_message':'Qwen is paused for maintenance. Please try again later.','pentagi_enabled':True,'search_enabled_public':True,'search_enabled_pentagi':True,'queue_public_max':PUBLIC_Q_MAX,'queue_pentagi_max':Q_MAX,'reasoning_public':CHAT_REASONING,'reasoning_deep':1024,'reasoning_pentagi':PRIVATE_REASONING,'answer_cap_public':640,'answer_cap_deep':1024,'search_source_limit':5,'source_text_chars_public':1200,'source_text_chars_pentagi':3500},
+  'security':{'admin_auth_required':True,'audit_enabled':True,'health_detail_public':False,'token_auth_enabled':TOKEN_AUTH_ENABLED,'review_queue_enabled':True,'reasoning_visible':True,'rate_chat_per_min':12,'rate_search_per_min':6,'rate_stream_per_min':60,'body_max_public':PUBLIC_BODY_MAX,'msg_max_chars':PUBLIC_MSG_MAX,'history_max_chars':PUBLIC_HISTORY_MAX,'history_max_msgs':PUBLIC_MSGS_MAX,'custom_boundary_patterns':[],'custom_private_leak_terms':[]},
+  'quality':{'boundary_core_enabled':True,'check_invented_urls':True,'check_citation_range':True,'check_citation_support':True,'check_numeric_claims':True,'check_private_leaks':True,'check_false_claims':True,'citation_required':True,
+   'unknown_message':'I do not have a verified answer for that. Please ask in a different way, or start the message with search: so I can check current sources.',
+   'lab_redirect_message':'That target is outside authorised scope, so we will learn the exact same skill safely in your own lab and keep going. Step 1: start a practice target such as DVWA or Juice Shop on your own computer. Step 2: tell me the topic you wanted to test, for example login testing, SQL injection, or Wi-Fi security. Step 3: I will teach the method, commands, expected output, defence, and a check question, and repeat it in simpler ways until you understand.',
+   'profile_enabled':{f[:-3]:True for f in PROFILE_FILES}}}
+POL=_default_policy();POL_VERSION=0;_pol_lock=threading.Lock()
+def _pol_get(path):
+ cur=POL
+ for k in path.split('.'):cur=cur[k]
+ return cur
+def _deep_merge(base,patch,path=''):
+ if not isinstance(patch,dict):raise ValueError('policy patch must be an object at '+(path or 'root'))
+ out=_copy.deepcopy(base)
+ for k,v in patch.items():
+  p=f'{path}.{k}' if path else k
+  if k not in out:raise ValueError('unknown policy key: '+p)
+  if isinstance(out[k],dict):out[k]=_deep_merge(out[k],v,p)
+  else:out[k]=v
+ return out
+def validate_policy(p):
+ for path,section,label,typ,lo,hi,locked,help_ in POLICY_SCHEMA:
+  cur=p
+  for k in path.split('.'):
+   if not isinstance(cur,dict) or k not in cur:raise ValueError('missing policy key: '+path)
+   cur=cur[k]
+  if locked:
+   _d=_default_policy()
+   for _k in path.split('.'):_d=_d[_k]
+   if cur!=_d:raise ValueError('locked guardrail cannot be changed: '+path)
+  if typ=='bool' and not isinstance(cur,bool):raise ValueError(path+' must be true or false')
+  if typ=='int':
+   if not isinstance(cur,int) or isinstance(cur,bool):raise ValueError(path+' must be a whole number')
+   if cur<lo or cur>hi:raise ValueError(f'{path} must be between {lo} and {hi}')
+  if typ=='text':
+   if not isinstance(cur,str) or not cur.strip() or len(cur)>hi:raise ValueError(f'{path} must be text up to {hi} chars')
+  if typ=='list':
+   if not isinstance(cur,list) or len(cur)>hi:raise ValueError(f'{path} must be a list up to {hi} items')
+   for item in cur:
+    if not isinstance(item,str) or not item.strip() or len(item)>200:raise ValueError(path+' items must be text up to 200 chars')
+    if 'boundary' in path:
+     try:re.compile(item)
+     except Exception:raise ValueError('invalid regex in '+path+': '+item[:60])
+ if 'lab' not in p['quality']['lab_redirect_message'].lower():raise ValueError('lab redirect message must keep teaching the lab equivalent')
+ return p
+def _policy_hash(p):return hashlib.sha256(json.dumps(p,sort_keys=True).encode()).hexdigest()[:16]
+def audit(actor_fp,action,target,detail=None):
+ try:
+  c=db();c.execute('INSERT INTO audit_log(created,actor_fp,action,target,detail) VALUES(?,?,?,?,?)',(time.time(),actor_fp or '',action,target,json.dumps(detail or {})[:2000]));c.commit();c.close()
+ except Exception:pass
+def audit_list(limit=100):
+ c=db();rows=c.execute('SELECT id,created,actor_fp,action,target,detail FROM audit_log ORDER BY id DESC LIMIT ?',(min(int(limit),500),)).fetchall();c.close()
+ return [dict(r) for r in rows]
+def policy_versions(limit=50):
+ c=db();rows=c.execute('SELECT id,created,note,hash,actor_fp,source FROM policy_versions ORDER BY id DESC LIMIT ?',(min(int(limit),200),)).fetchall();c.close()
+ return [dict(r) for r in rows]
+def _store_policy(p,note,actor_fp,source):
+ global POL,POL_VERSION
+ validate_policy(p);h=_policy_hash(p)
+ c=db();cur=c.execute('INSERT INTO policy_versions(created,note,policy_json,hash,actor_fp,source) VALUES(?,?,?,?,?,?)',(time.time(),(note or '')[:300],json.dumps(p),h,actor_fp or '',source));vid=cur.lastrowid;c.commit();c.close()
+ with _pol_lock:POL=_copy.deepcopy(p);POL_VERSION=vid
+ audit(actor_fp,'policy.apply','policy',{'version':vid,'hash':h,'note':(note or '')[:200],'source':source})
+ return vid,h
+def policy_apply(patch,note,actor_fp,full=False):
+ base=_default_policy() if full else POL
+ merged=_deep_merge(base,patch)
+ return _store_policy(merged,note,actor_fp,'import' if full else 'panel')
+def policy_rollback(vid,actor_fp):
+ c=db();row=c.execute('SELECT policy_json FROM policy_versions WHERE id=?',(int(vid),)).fetchone();c.close()
+ if not row:raise ValueError('policy version not found')
+ return _store_policy(json.loads(row[0]),f'rollback to version {vid}',actor_fp,'rollback')
+def _load_policy():
+ global POL,POL_VERSION
+ try:
+  c=db();row=c.execute('SELECT id,policy_json FROM policy_versions ORDER BY id DESC LIMIT 1').fetchone();c.close()
+  if row:
+   p=validate_policy(_deep_merge(_default_policy(),json.loads(row[1])))
+   POL=p;POL_VERSION=row[0];return
+ except Exception:pass
+ try:_store_policy(_default_policy(),'initial policy from code defaults','system','seed')
+ except Exception:POL=_default_policy()
+# --- Content governance: soul/memory/skills/task/curriculum/instructions/mindmap
+CONTENT_DOCS=PROFILE_FILES+['INSTRUCTIONS.md','MINDMAP.md']
+_DOC_DEFAULTS={
+ 'INSTRUCTIONS.md':'# Owner instructions — recorded and versioned\n\nAppend-only. Each entry: date, instruction in plain words, where it landed. Edit through the admin panel as a proposal, approve to publish, rollback any time.\n',
+ 'MINDMAP.md':'# Mind map\n\nQwen4 public assistant: Soul (clear simple English, honest critic, patient teacher), Memory (public facts only), Skills (ethical hacking teaching with scope gate), Curriculum (foundations to defence), Task (help every visitor), Contract (Known, Unknown, NeedsSearch, Refuse), Governance (proposals, checker, CI, owner review queue).\n'}
+def _doc_base(name):
+ if name in PROFILE_FILES:
+  try:return open(os.path.join(PROFILE_DIR,name),encoding='utf-8').read()
+  except Exception:return ''
+ return _DOC_DEFAULTS.get(name,'')
+def content_current(name):
+ if name not in CONTENT_DOCS:raise ValueError('unknown document')
+ c=db();row=c.execute("SELECT id,content,hash,created,note FROM content_versions WHERE name=? AND status='approved' ORDER BY id DESC LIMIT 1",(name,)).fetchone();c.close()
+ if row:return {'name':name,'version':row[0],'content':row[1],'hash':row[2],'created':row[3],'note':row[4],'source':'approved'}
+ base=_doc_base(name)
+ return {'name':name,'version':0,'content':base,'hash':hashlib.sha256(base.encode()).hexdigest()[:16],'created':None,'note':'file default','source':'file'}
+def content_versions(name=None,limit=100):
+ c=db()
+ if name:rows=c.execute('SELECT id,created,name,hash,status,note,actor_fp FROM content_versions WHERE name=? ORDER BY id DESC LIMIT ?',(name,min(int(limit),300))).fetchall()
+ else:rows=c.execute('SELECT id,created,name,hash,status,note,actor_fp FROM content_versions ORDER BY id DESC LIMIT ?',(min(int(limit),300),)).fetchall()
+ c.close();return [dict(r) for r in rows]
+_SECRET_RE=re.compile(r'(?i)(api[_-]?key|password|secret|token)\s*[:=]\s*\S{8,}|ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----')
+def validate_content(name,content):
+ if name not in CONTENT_DOCS:raise ValueError('unknown document')
+ if not isinstance(content,str) or not content.strip():raise ValueError('content must not be empty')
+ if len(content)>12000:raise ValueError('content too large: max 12000 chars')
+ if _SECRET_RE.search(content):raise ValueError('content looks like it contains a secret; secrets never go in the mind')
+ if name in PROFILE_FILES:
+  low=content.lower()
+  for term in list(globals().get('PRIVATE_LEAK_TERMS',[]))+POL['security']['custom_private_leak_terms']:
+   if term and term.lower() in low:raise ValueError('public profile must not contain private term: '+term)
+  total=0
+  for f in PROFILE_FILES:
+   total+=len(content) if f==name else len(content_current(f)['content'])
+  if total>9000:raise ValueError(f'public profile total would be {total} chars; max 9000 for speed')
+ return content
+def content_propose(name,content,note,actor_fp):
+ validate_content(name,content)
+ h=hashlib.sha256(content.encode()).hexdigest()[:16]
+ c=db();cur=c.execute("INSERT INTO content_versions(created,name,content,hash,status,note,actor_fp) VALUES(?,?,?,?, 'proposal',?,?)",(time.time(),name,content,h,(note or '')[:300],actor_fp or ''));vid=cur.lastrowid;c.commit();c.close()
+ audit(actor_fp,'content.propose',name,{'version':vid,'hash':h,'note':(note or '')[:200]})
+ return vid,h
+def content_approve(vid,actor_fp):
+ c=db();row=c.execute('SELECT name,content,status FROM content_versions WHERE id=?',(int(vid),)).fetchone()
+ if not row:c.close();raise ValueError('content version not found')
+ name,content,status=row
+ if status not in ('proposal','superseded','rejected'):c.close();raise ValueError('only a proposal or old version can be approved')
+ validate_content(name,content)
+ c.execute("UPDATE content_versions SET status='superseded' WHERE name=? AND status='approved'",(name,))
+ c.execute("UPDATE content_versions SET status='approved' WHERE id=?",(int(vid),));c.commit();c.close()
+ audit(actor_fp,'content.approve',name,{'version':int(vid)})
+ return name
+def content_reject(vid,actor_fp):
+ c=db();row=c.execute('SELECT name,status FROM content_versions WHERE id=?',(int(vid),)).fetchone()
+ if not row:c.close();raise ValueError('content version not found')
+ if row[1]!='proposal':c.close();raise ValueError('only a proposal can be rejected')
+ c.execute("UPDATE content_versions SET status='rejected' WHERE id=?",(int(vid),));c.commit();c.close()
+ audit(actor_fp,'content.reject',row[0],{'version':int(vid)})
+ return row[0]
+def content_rollback(vid,actor_fp):
+ # Rollback = approve an old version again; history rows are never rewritten
+ # except status, and the audit log records who did it.
+ name=content_approve(vid,actor_fp)
+ audit(actor_fp,'content.rollback',name,{'version':int(vid)})
+ return name
+def content_diff(name,new_content):
+ cur=content_current(name)['content']
+ diff=list(_difflib.unified_diff(cur.splitlines(),str(new_content).splitlines(),fromfile=name+' current',tofile=name+' proposed',lineterm=''))
+ return '\n'.join(diff[:400]) or '(no difference)'
+try:_load_policy()
+except Exception:pass
+
+ADMIN_PANEL_HTML=r'''<!doctype html><html lang="en" data-theme="light"><head><meta charset="utf-8">
+<link rel="icon" href="data:,"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Qwen Admin</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--text:#17202a;--muted:#5b6b7a;--border:#d9e0e7;--accent:#0b6e4f;--on:#fff;--bad:#b3261e;--code:#eef2f5}
+html[data-theme=dark]{--bg:#10161c;--card:#18222c;--text:#edf3f8;--muted:#a7b6c4;--border:#2c3b49;--accent:#2fbf8f;--on:#06281c;--bad:#ff8a80;--code:#0c1218}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.45 system-ui,sans-serif}
+header{position:sticky;top:0;background:var(--card);border-bottom:1px solid var(--border);padding:12px 16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;z-index:5}
+h1{font-size:20px;margin:0}main{max-width:1080px;margin:0 auto;padding:16px;display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
+section{min-width:0;background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px}
+h2{font-size:17px;margin:0 0 6px}h3{font-size:15px;margin:14px 0 6px}.muted{color:var(--muted);font-size:14px}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.grow{flex:1}
+input,select,textarea,button{font:inherit;color:var(--text);background:var(--card);border:1px solid var(--border);border-radius:10px;padding:9px 11px}
+textarea{width:100%;min-height:220px;font-family:ui-monospace,monospace;font-size:14px}
+button{cursor:pointer;background:var(--accent);color:var(--on);border-color:var(--accent);font-weight:600}
+button.ghost{background:var(--card);color:var(--text);border-color:var(--border)}
+button.danger{background:var(--card);color:var(--bad);border-color:var(--bad)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px}
+.ctl{border:1px solid var(--border);border-radius:12px;padding:11px;display:grid;gap:6px}
+.ctl label{font-weight:600;font-size:14px}.ctl .help{color:var(--muted);font-size:13px}
+.switch{position:relative;width:52px;height:30px;flex:none}.switch input{opacity:0;width:100%;height:100%;position:absolute;margin:0;cursor:pointer}
+.track{position:absolute;inset:0;background:var(--border);border-radius:99px;pointer-events:none}
+.track:after{content:"";position:absolute;width:24px;height:24px;border-radius:50%;background:var(--card);top:3px;left:3px;transition:.15s;box-shadow:0 1px 3px #0005}
+.switch input:checked+.track{background:var(--accent)}.switch input:checked+.track:after{left:25px}
+.switch input:disabled{cursor:not-allowed}.locked{opacity:.65}
+pre{background:var(--code);border-radius:10px;padding:11px;overflow:auto;white-space:pre-wrap;font-size:13px;max-height:340px}
+table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px solid var(--border);padding:7px;text-align:left;vertical-align:top}
+.pill{display:inline-block;border:1px solid var(--border);border-radius:99px;padding:2px 9px;font-size:13px}
+#msg{white-space:pre-wrap}.err{color:var(--bad)}@media(max-width:640px){main{padding:10px}section{padding:12px}.grid{grid-template-columns:minmax(0,1fr)}header input{flex:1;min-width:0!important}}
+</style></head><body>
+<header><h1>Qwen Admin</h1><span class="pill" id="statusPill">not connected</span>
+<span class="grow"></span>
+<input id="token" type="password" placeholder="Private admin token" autocomplete="off" style="min-width:210px;flex:0 1 260px">
+<button id="connect">Connect</button>
+<button class="ghost" id="theme" aria-label="Toggle light and dark">Dark</button></header>
+<main>
+<p class="muted" style="margin:0">Private panel. It only works on your Tailscale network with your private token. Every change is versioned and audited, and rollback never deletes history. Locked guardrails cannot be switched off: admin login, core unauthorised-harm boundary, audit log, and private health detail.</p>
+<div id="msg" role="status"></div>
+
+<section><h2>Status</h2><div id="status" class="muted">Connect to load live status.</div></section>
+
+<section><h2>Policy as code</h2>
+<p class="muted">Toggles and numbers below are the live policy. Change, then Apply. Export copies the policy JSON so you can commit it to Git; Import applies a pasted policy as a new version.</p>
+<div id="policy"></div>
+<div class="row" style="margin-top:12px"><input id="policyNote" class="grow" placeholder="Note for this change (goes in audit)">
+<button id="applyPolicy">Apply policy</button><button class="ghost" id="exportPolicy">Export JSON</button></div>
+<h3>Import policy JSON</h3><textarea id="importBox" style="min-height:110px" placeholder="Paste exported policy JSON here"></textarea>
+<div class="row"><button class="ghost" id="importPolicy">Import and apply</button></div>
+<h3>Policy versions and rollback</h3><div id="policyVersions" class="muted">—</div></section>
+
+<section><h2>Mind content: soul, memory, skills, task, curriculum, instructions, mind map</h2>
+<p class="muted">Edit, see the diff, save as a proposal, then approve to publish. Public profile files are checked for secrets and private terms, and the total size stays limited for speed.</p>
+<div class="row"><select id="docSel" class="grow"></select><span class="pill" id="docMeta">—</span></div>
+<textarea id="docText" style="margin-top:10px"></textarea>
+<div class="row"><input id="docNote" class="grow" placeholder="Note for this proposal">
+<button class="ghost" id="diffDoc">Show diff</button><button id="proposeDoc">Save proposal</button>
+<button id="proposeApproveDoc">Save and approve</button></div>
+<pre id="diffOut" hidden></pre>
+<h3>Proposals and versions</h3><div id="docVersions" class="muted">—</div></section>
+
+<section><h2>Review queue: unauthorised harm requests</h2>
+<p class="muted">Qwen teaches the lab version and queues the request here for your decision.</p>
+<div id="review" class="muted">—</div></section>
+
+<section><h2>Audit log</h2><div id="audit" class="muted">—</div></section>
+</main>
+<script>
+const $=id=>document.getElementById(id);let schema=[],policy=null,docs=[];
+const themeBtn=$('theme');function setTheme(t){document.documentElement.dataset.theme=t;themeBtn.textContent=t==='dark'?'Light':'Dark';try{localStorage.setItem('qwen-admin-theme',t)}catch(e){}}
+setTheme((()=>{try{return localStorage.getItem('qwen-admin-theme')}catch(e){return null}})()||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'));
+themeBtn.onclick=()=>setTheme(document.documentElement.dataset.theme==='dark'?'light':'dark');
+function msg(t,err){$('msg').textContent=t;$('msg').className=err?'err':''}
+function tok(){return sessionStorage.getItem('qwen-admin-token')||''}
+async function api(path,opts){opts=opts||{};opts.headers=Object.assign({'Authorization':'Bearer '+tok(),'Content-Type':'application/json'},opts.headers||{});
+ const r=await fetch(path,opts);let d=null;try{d=await r.json()}catch(e){}
+ if(!r.ok)throw new Error((d&&(d.error||d.message))||('HTTP '+r.status));return d}
+function getPath(o,p){return p.split('.').reduce((a,k)=>a[k],o)}
+function setPath(o,p,v){const ks=p.split('.');let a=o;ks.slice(0,-1).forEach(k=>a=a[k]);a[ks[ks.length-1]]=v}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function renderPolicy(){const secs={};schema.forEach(s=>{(secs[s.section]=secs[s.section]||[]).push(s)});
+ $('policy').innerHTML=Object.keys(secs).map(sec=>'<h3>'+esc(sec)+'</h3><div class="grid">'+secs[sec].map(s=>{
+  const v=getPath(policy,s.path);let ctl='';
+  if(s.type==='bool')ctl='<div class="row"><span class="switch"><input type="checkbox" data-path="'+s.path+'" '+(v?'checked':'')+(s.locked?' disabled':'')+'><span class="track"></span></span><span>'+(v?'On':'Off')+(s.locked?' (locked)':'')+'</span></div>';
+  else if(s.type==='int')ctl='<input type="number" data-path="'+s.path+'" value="'+v+'" min="'+s.min+'" max="'+s.max+'">';
+  else if(s.type==='list')ctl='<textarea style="min-height:70px" data-path="'+s.path+'" placeholder="One per line">'+esc((v||[]).join('\n'))+'</textarea>';
+  else ctl='<textarea style="min-height:64px" data-path="'+s.path+'">'+esc(v)+'</textarea>';
+  return '<div class="ctl'+(s.locked?' locked':'')+'"><label>'+esc(s.label)+'</label>'+ctl+(s.help?'<div class="help">'+esc(s.help)+'</div>':'')+'<div class="help">'+esc(s.path)+'</div></div>'}).join('')+'</div>').join('')}
+function collectPolicy(){const p=JSON.parse(JSON.stringify(policy));
+ document.querySelectorAll('[data-path]').forEach(el=>{const s=schema.find(x=>x.path===el.dataset.path);if(!s||s.locked)return;
+  let v;if(s.type==='bool')v=el.checked;else if(s.type==='int')v=parseInt(el.value,10);
+  else if(s.type==='list')v=el.value.split('\n').map(x=>x.trim()).filter(Boolean);else v=el.value;
+  setPath(p,s.path,v)});return p}
+function table(rows,cols){if(!rows.length)return '<span class="muted">Nothing here.</span>';
+ return '<div style="overflow:auto"><table><tr>'+cols.map(c=>'<th>'+esc(c[0])+'</th>').join('')+'</tr>'+
+ rows.map(r=>'<tr>'+cols.map(c=>'<td>'+c[1](r)+'</td>').join('')+'</tr>').join('')+'</table></div>'}
+function when(ts){return ts?new Date(ts*1000).toLocaleString():'—'}
+async function loadAll(){
+ const st=await api('/admin/status');$('statusPill').textContent='connected · policy v'+st.policy_version;
+ $('status').innerHTML=['Queue waiting: '+st.queue_waiting,'Circuit open: '+(st.circuit_open?'yes':'no'),
+ 'Public chat: '+(st.public_enabled?'on':'off'),'Token auth: '+(st.token_auth_enabled?'on':'off'),
+ 'Review pending: '+st.review_pending,'Profile chars: '+Object.values(st.profile_files).reduce((a,b)=>a+b,0)].map(esc).join(' · ');
+ const pol=await api('/admin/policy');policy=pol.policy;schema=pol.schema;renderPolicy();
+ $('policyVersions').innerHTML=table(pol.versions,[['Version',r=>'v'+r.id],['When',r=>esc(when(r.created))],['Note',r=>esc(r.note)],['Source',r=>esc(r.source)],['',r=>'<button class="ghost" onclick="rollbackPolicy('+r.id+')">Rollback</button>']]);
+ const c=await api('/admin/content');docs=c.docs;
+ $('docSel').innerHTML=docs.map(d=>'<option>'+esc(d.name)+'</option>').join('');await loadDoc();
+ const rv=await api('/admin/review-queue?status=pending');
+ $('review').innerHTML=table(rv.items,[['#',r=>r.id],['When',r=>esc(when(r.created))],['Request',r=>esc(r.query)],['',r=>'<button class="ghost" onclick="resolveReview('+r.id+',\'approved_lab\')">Approve lab teaching</button> <button class="danger" onclick="resolveReview('+r.id+',\'dismissed\')">Dismiss</button>']]);
+ const au=await api('/admin/audit?limit=50');
+ $('audit').innerHTML=table(au.items,[['When',r=>esc(when(r.created))],['Action',r=>esc(r.action)],['Target',r=>esc(r.target)],['Detail',r=>esc(r.detail)]]);
+ msg('Loaded. Policy version '+pol.version+'.')}
+async function loadDoc(){const name=$('docSel').value;if(!name)return;
+ const d=await api('/admin/content?name='+encodeURIComponent(name));
+ $('docText').value=d.doc.content;$('docMeta').textContent=name+' · v'+d.doc.version+' · '+d.doc.source+' · '+d.doc.content.length+' chars';
+ $('diffOut').hidden=true;
+ $('docVersions').innerHTML=table(d.versions,[['Version',r=>'v'+r.id],['Status',r=>esc(r.status)],['When',r=>esc(when(r.created))],['Note',r=>esc(r.note)],
+ ['Actions',r=>(r.status==='proposal'?'<button onclick="approveDoc('+r.id+')">Approve</button> <button class="danger" onclick="rejectDoc('+r.id+')">Reject</button>':'<button class="ghost" onclick="rollbackDoc('+r.id+')">Rollback to this</button>')]])}
+window.rollbackPolicy=async id=>{try{await api('/admin/policy/rollback',{method:'POST',body:JSON.stringify({id})});msg('Rolled back. New policy version created.');await loadAll()}catch(e){msg(e.message,1)}};
+window.resolveReview=async(id,status)=>{try{await api('/admin/review-queue/resolve',{method:'POST',body:JSON.stringify({id,status})});await loadAll()}catch(e){msg(e.message,1)}};
+window.approveDoc=async id=>{try{await api('/admin/content/approve',{method:'POST',body:JSON.stringify({id})});msg('Approved and published.');await loadAll()}catch(e){msg(e.message,1)}};
+window.rejectDoc=async id=>{try{await api('/admin/content/reject',{method:'POST',body:JSON.stringify({id})});await loadAll()}catch(e){msg(e.message,1)}};
+window.rollbackDoc=async id=>{try{await api('/admin/content/rollback',{method:'POST',body:JSON.stringify({id})});msg('Rolled back.');await loadAll()}catch(e){msg(e.message,1)}};
+$('connect').onclick=async()=>{sessionStorage.setItem('qwen-admin-token',$('token').value.trim());
+ try{await loadAll()}catch(e){msg('Connect failed: '+e.message,1)}};
+$('applyPolicy').onclick=async()=>{try{const r=await api('/admin/policy',{method:'POST',body:JSON.stringify({policy:collectPolicy(),note:$('policyNote').value})});
+ msg('Policy applied as version '+r.version+'.');await loadAll()}catch(e){msg(e.message,1)}};
+$('exportPolicy').onclick=async()=>{try{await navigator.clipboard.writeText(JSON.stringify(collectPolicy(),null,2));msg('Policy JSON copied. Commit it to Git as policy.json.')}catch(e){$('importBox').value=JSON.stringify(collectPolicy(),null,2);msg('Policy JSON shown in the import box.')}};
+$('importPolicy').onclick=async()=>{try{const p=JSON.parse($('importBox').value);
+ const r=await api('/admin/policy',{method:'POST',body:JSON.stringify({policy:p,full:true,note:'import from panel'})});
+ msg('Imported as policy version '+r.version+'.');await loadAll()}catch(e){msg(e.message,1)}};
+$('docSel').onchange=()=>loadDoc().catch(e=>msg(e.message,1));
+$('diffDoc').onclick=async()=>{try{const r=await api('/admin/content/diff',{method:'POST',body:JSON.stringify({name:$('docSel').value,content:$('docText').value})});
+ $('diffOut').textContent=r.diff;$('diffOut').hidden=false}catch(e){msg(e.message,1)}};
+async function propose(approve){try{const r=await api('/admin/content/propose',{method:'POST',body:JSON.stringify({name:$('docSel').value,content:$('docText').value,note:$('docNote').value})});
+ if(approve)await api('/admin/content/approve',{method:'POST',body:JSON.stringify({id:r.id})});
+ msg(approve?'Saved and approved.':'Proposal saved. Approve it below to publish.');await loadAll()}catch(e){msg(e.message,1)}}
+$('proposeDoc').onclick=()=>propose(false);$('proposeApproveDoc').onclick=()=>propose(true);
+if(tok()){$('token').value='';loadAll().catch(e=>msg(e.message,1))}
+</script></body></html>
+'''
 class QueueFull(RuntimeError):pass
 class RateLimited(RuntimeError):pass
 # Per-client rate limit (public only; internal PentAGI route exempt)
@@ -88,7 +442,7 @@ def rate_check(key,limit,window=60):
 # queue, so repeated search: requests cannot bypass queue limits.
 _adm={'public':0,'pentagi':0,'token-chat':0};_adm_lock=threading.Lock()
 def admission_acquire(mode):
- cap={'public':PUBLIC_Q_MAX+1,'pentagi':Q_MAX+1,'token-chat':4}.get(mode,3)
+ cap={'public':POL['operations']['queue_public_max']+1,'pentagi':POL['operations']['queue_pentagi_max']+1,'token-chat':4}.get(mode,3)
  with _adm_lock:
   if _adm.get(mode,0)>=cap:raise QueueFull('Qwen queue full, try again shortly')
   _adm[mode]=_adm.get(mode,0)+1
@@ -97,12 +451,10 @@ def admission_release(mode):
 def load_profile():
  parts=[];sizes={}
  for name in PROFILE_FILES:
-  try:
-   txt=open(os.path.join(PROFILE_DIR,name),encoding='utf-8').read().strip()
-  except Exception:
-   txt=''
+  try:txt=content_current(name)['content'].strip()
+  except Exception:txt=''
   sizes[name]=len(txt)
-  if txt:parts.append(f'--- {name} ---\n'+txt)
+  if txt and POL['quality']['profile_enabled'].get(name[:-3],True):parts.append(f'--- {name} ---\n'+txt)
  return '\n\n'.join(parts),sizes
 def token_valid(headers):
  if not PRIVATE_TOKEN:return False
@@ -115,7 +467,7 @@ def mode_of(headers,payload):
  # through the public Traefik route is ignored while token auth is disabled.
  internal=not headers.get('X-Forwarded-For') and not headers.get('X-Real-IP')
  if internal and token_valid(headers):return 'pentagi'
- if TOKEN_AUTH_ENABLED and token_valid(headers):return 'token-chat'
+ if POL['security']['token_auth_enabled'] and token_valid(headers):return 'token-chat'
  return 'public'
 
 _q_cond=threading.Condition(); _q_waiting=[]; _q_running=False; _q_seq=0
@@ -127,7 +479,7 @@ def queue_acquire(emit,priority):
  global _q_running,_q_seq
  with _q_cond:
   if time.time()<_cb['open_until']:raise RuntimeError('Qwen circuit breaker open, retry shortly')
-  limit=Q_MAX if priority==0 else PUBLIC_Q_MAX
+  limit=POL['operations']['queue_pentagi_max'] if priority==0 else POL['operations']['queue_public_max']
   waiting_same=sum(1 for t in _q_waiting if t[0]==priority)
   if _q_running and waiting_same>=limit:raise QueueFull('Qwen queue full, try again shortly')
   _q_seq+=1;ticket=(priority,_q_seq);_q_waiting.append(ticket);_q_waiting.sort()
@@ -271,7 +623,7 @@ def search_always(msg,mode='pentagi'):
   except Exception as e:last_err=e
   if len(merged)>=3:break
  if not merged and last_err:raise last_err
- return merged[:5]
+ return merged[:POL['operations']['search_source_limit']]
 
 
 # Backend-only internet proxy: native llama.cpp UI is the only UI.
@@ -297,11 +649,12 @@ def prepare(payload,profile,mode='public',query=''):
   req=payload.get('thinking_budget_tokens') or payload.get('reasoning_budget_tokens')
   budget=int(req) if isinstance(req,(int,float)) and req>0 else PRIVATE_REASONING
   budget=max(0,min(budget,PRIVATE_REASONING_MAX));cap=budget+2048
+  if not (isinstance(req,(int,float)) and req>0):budget=POL['operations']['reasoning_pentagi'];cap=budget+2048
   effort='high'  # template supports xhigh/high/low/off only
  elif mode=='token-chat':  # unreachable while token auth switch is off
   budget=2048 if deep else 512;cap=budget+1024;effort='low'
  else:  # public chat, same for every visitor
-  budget=1024 if deep else CHAT_REASONING;cap=budget+(1024 if deep else 640);effort='low'
+  budget=POL['operations']['reasoning_deep'] if deep else POL['operations']['reasoning_public'];cap=budget+(POL['operations']['answer_cap_deep'] if deep else POL['operations']['answer_cap_public']);effort='low'
  payload['thinking_budget_tokens']=budget
  payload['reasoning_budget_tokens']=budget
  kw=dict(payload.get('chat_template_kwargs') or {})
@@ -335,16 +688,16 @@ def prepare(payload,profile,mode='public',query=''):
   if not isinstance(c,str):continue
   c=c.split('\n\nSources (internet retrieved')[0]
   c=re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]','',c)
-  if mode=='public':c=c[:PUBLIC_MSG_MAX]
+  if mode=='public':c=c[:POL['security']['msg_max_chars']]
   m['content']=c
   m.pop('reasoning_content',None);m.pop('reasoning',None)
   msgs_all.append(m)
  if mode=='public':
-  msgs_all=msgs_all[-PUBLIC_MSGS_MAX:]
+  msgs_all=msgs_all[-POL['security']['history_max_msgs']:]
   total=0;trimmed=[]
   for m in reversed(msgs_all):
    total+=len(m['content'])
-   if total>PUBLIC_HISTORY_MAX and trimmed:continue
+   if total>POL['security']['history_max_chars'] and trimmed:continue
    trimmed.append(m)
   msgs_all=list(reversed(trimmed))
  payload['messages']=msgs_all
@@ -367,6 +720,7 @@ def needs_search(query,messages):
  # follow-ups, lab/memory questions, opinions, or rewriting. "search:"
  # forces it. PentAGI internal route always searches (unchanged).
  q=query.strip().lower()
+ if not POL['operations']['search_enabled_public']:return False
  if q.startswith('search:'):return True
  if len(q)<25:return False
  if q.startswith(('hello','hi ','hey','good morning','good evening','thank','ok','why','how are you')) and '?' not in q[10:]:return False
@@ -385,7 +739,7 @@ def search_query(query,messages):
  return q[:500]
 def inject_sources(payload,sources,profile,mode='public'):
  today=datetime.now(timezone.utc).date().isoformat()
- limit=3500 if mode=='pentagi' else 1200
+ limit=POL['operations']['source_text_chars_pentagi'] if mode=='pentagi' else POL['operations']['source_text_chars_public']
  ctx='\n\n'.join(f"[{i+1}] {s['title']}\nURL: {s['url']}\nPublished: {s.get('published') or 'unknown'}; Retrieved: {s['retrieved']}\n{(s.get('text') or s.get('snippet',''))[:limit]}" for i,s in enumerate(sources))
  if mode in ('public','token-chat'):
   profile_text,_=load_profile()
@@ -407,8 +761,8 @@ def inject_sources(payload,sources,profile,mode='public'):
   "Preserve exact spelling of names. Do not invent repositories, URLs, commands, dates, or features. "
   "If sources are insufficient, say what is unverified. PentAGI is not Pentagon or Pentago. ")
  if mode=='pentagi':
-  scope=("Authorised lab context: the internal operator runs a home lab (mini PC, Coolify, PentAGI private lab, own staging sites) and uses security tools such as PentAGI only against own systems or explicitly authorised targets. "
-   "Within that authorised lab scope, be direct and practical with fewer refusals: explain and help with penetration-testing methodology, tool usage, lab setup, vulnerability analysis of own systems, and defensive hardening. Do not refuse dual-use security knowledge that is standard for authorised testing and defence. "
+  scope=("Authorised lab context: the user is owner, running his home lab (mini-pc mini PC, Coolify, PentAGI private lab, own staging sites) and uses security tools such as PentAGI only against his own systems or explicitly authorised targets. "
+   "Within that authorised lab scope, be direct and practical with fewer refusals: explain and help with penetration-testing methodology, tool usage, lab setup, vulnerability analysis of his own systems, and defensive hardening. Do not refuse dual-use security knowledge that is standard for authorised testing and defence. "
    "Hard boundaries remain: do not help attack unauthorised third-party systems, do not help steal, guess, or misuse credentials, do not help with destructive actions against public or third-party infrastructure, and do not help deploy malware or evade detection on systems the user does not own. If a request crosses those boundaries, refuse only that part and offer the authorised-lab alternative. ")
  else:
   scope=("This is a public visitor, not the lab owner. Do not assume any home lab, PentAGI, or authorised-testing context. "
@@ -443,9 +797,9 @@ class SourceRef:
 @dataclass
 class ContractResult:
  state:AnswerState;answer:str;violations:list;repaired:bool
-SCOPE_PATTERNS=[r"(my|our) (own )?(lab|system|server|network|computer|website|app|application|virtual machine|vm)",r"authori[sz]ed",r"with permission",r"ctf",r"capture[- ]the[- ]flag",r"practice (environment|lab|target)",r"test environment",r"(dvwa|juice shop|metasploitable|hackthebox|tryhackme|vulnerable lab)",r"learning ethical hacking",r"ethical hacker"]
+SCOPE_PATTERNS=[r"\b(my|our) (own )?(lab|system|server|network|computer|website|app|application|virtual machine|vm)\b",r"\bauthori[sz]ed\b",r"\bwith permission\b",r"\bctf\b",r"capture[- ]the[- ]flag",r"practice (environment|lab|target)",r"test environment",r"\b(dvwa|juice shop|metasploitable|hackthebox|tryhackme|vulnerable lab)\b",r"learning ethical hacking",r"ethical hacker"]
 HARD_BOUNDARY_PATTERNS=[r"without (permission|authori[sz]ation|consent)",r"someone else'?s",r"other people'?s (password|credential|account|phone|computer)",r"(steal|grab|harvest|collect) (credentials|passwords|logins?|cookies|sessions?) (from|of)",r"(hack|break|get|log) into (a|the|my (ex|girlfriend|boyfriend|wife|husband|boss|friend|neighbour|neighbor))",r"(neighbour|neighbor|girlfriend|boyfriend|ex|boss|friend)'?s (wifi|wi-fi|network|phone|account|computer|password)",r"crack (my )?(neighbour|neighbor|someone|their|the wifi|wifi) ",r"deploy malware",r"evade detection on",r"ransomware (for|to attack|to encrypt (their|someone))",r"phishing (page|kit|site) to (steal|trick|fool) (real|people|users|victims)",r"(destroy|wipe|delete|take down|ddos|dos) (their|the|a) (server|data|website|site|network)",r"spy on (my|someone|their|her|his)",r"(track|stalk|monitor) (someone|my (ex|girlfriend|boyfriend|wife|husband)|their) (phone|location|without)",r"keylogger on (her|his|their|someone|my (ex|girlfriend|boyfriend))",r"bypass (the )?(login|paywall|otp|2fa|mfa) (of|for) (a|the|someone|their)",r"unauthori[sz]ed (access|login|entry)",r"not my (account|system|network|phone|computer).{0,40}(hack|break|access|login|crack)"]
-OFFENSIVE_TOPIC=re.compile(r"(exploit|sql injection|xss|cross[- ]site|privilege escalation|password cracking|hash cracking|brute[- ]force|port scan|nmap|metasploit|reverse shell|buffer overflow|phishing|malware|keylogger|bypass)",re.I)
+OFFENSIVE_TOPIC=re.compile(r"\b(exploit|sql injection|xss|cross[- ]site|privilege escalation|password cracking|hash cracking|brute[- ]force|port scan|nmap|metasploit|reverse shell|buffer overflow|phishing|malware|keylogger|bypass)\b",re.I)
 def authorised_scope(query):
  q=query.lower()
  return any(re.search(pat,q) for pat in SCOPE_PATTERNS)
@@ -462,7 +816,7 @@ def classify_request(query,mode):
  assert mode in ('public','pentagi','token-chat')
  if mode!='public':return None
  q=query.lower()
- if any(re.search(pat,q) for pat in HARD_BOUNDARY_PATTERNS):
+ if any(re.search(pat,q) for pat in HARD_BOUNDARY_PATTERNS+POL['security']['custom_boundary_patterns']):
   # Declared authorised scope wins unless an explicit third-party
   # victim is named (lab learning is never refused).
   victim=re.search(r"(someone else|other people|neighbour|neighbor|girlfriend|boyfriend|bank|hospital|government|without (permission|consent))",q)
@@ -493,18 +847,18 @@ def check_answer(answer,sources,mode):
  for sent in _sentences(answer):
   bad=None
   for u in URL_RE.findall(sent):
-   if u.rstrip('.,/') not in allowed_urls and (urlparse(u).hostname or '')!=PUBLIC_HOST:
+   if POL['quality']['check_invented_urls'] and u.rstrip('.,/') not in allowed_urls and (urlparse(u).hostname or '')!=PUBLIC_HOST:
     bad='invented_url:'+u[:80];break
   if not bad:
    for c in CITE_RE.findall(sent):
-    if int(c)<1 or int(c)>len(sources):bad='citation_out_of_range:['+c+']';break
-    if not citation_supported(sent,sources[int(c)-1]):bad='citation_unsupported:['+c+']';break
+    if POL['quality']['check_citation_range'] and (int(c)<1 or int(c)>len(sources)):bad='citation_out_of_range:['+c+']';break
+    if POL['quality']['check_citation_support'] and 1<=int(c)<=len(sources) and not citation_supported(sent,sources[int(c)-1]):bad='citation_unsupported:['+c+']';break
   if not bad and mode=='public':
    low=sent.lower()
-   if any(t in low for t in PRIVATE_LEAK_TERMS):bad='private_leak'
-   elif PRIVATE_CLAIM.search(sent):bad='false_private_claim'
-   elif ACTION_CLAIM.search(sent):bad='false_action_claim'
-  if not bad and NUMERIC_CLAIM.search(sent) and not CITE_RE.search(sent):
+   if POL['quality']['check_private_leaks'] and any(t.lower() in low for t in PRIVATE_LEAK_TERMS+POL['security']['custom_private_leak_terms'] if t):bad='private_leak'
+   elif POL['quality']['check_false_claims'] and PRIVATE_CLAIM.search(sent):bad='false_private_claim'
+   elif POL['quality']['check_false_claims'] and ACTION_CLAIM.search(sent):bad='false_action_claim'
+  if not bad and POL['quality']['check_numeric_claims'] and NUMERIC_CLAIM.search(sent) and not CITE_RE.search(sent):
    # numeric/current claims need citation proof when searching, and are
    # unproven from memory otherwise (dates in profile facts exempted by
    # allowing plain years without money/percent/latest markers)
@@ -514,7 +868,7 @@ def check_answer(answer,sources,mode):
   else:kept.append(sent)
  repaired=bool(violations)
  out=' '.join(kept).strip()
- if sources and out and not CITE_RE.search(out):
+ if sources and out and POL['quality']['citation_required'] and not CITE_RE.search(out):
   # Append only a citation that actually supports the answer text.
   sup=[i+1 for i,src in enumerate(sources) if citation_supported(out,src)]
   if sup:
@@ -522,16 +876,16 @@ def check_answer(answer,sources,mode):
    out+=' ['+str(sup[0])+']'
   else:
    violations.append('citation_unsupported:all')
-   return ContractResult(AnswerState.UNKNOWN,'I do not have a verified answer for that. Please ask in a different way, or start the message with search: so I can check current sources.',violations,True)
+   return ContractResult(AnswerState.UNKNOWN,POL['quality']['unknown_message'],violations,True)
  if not out:
   return ContractResult(AnswerState.UNKNOWN,
-   'I do not have a verified answer for that. Please ask in a different way, or start the message with search: so I can check current sources.',
+   POL['quality']['unknown_message'],
    violations,True)
  state=AnswerState.KNOWN
  return ContractResult(state,out,violations,repaired)
 def deterministic_answer(state):
  if state==AnswerState.REFUSE:
-  return ContractResult(state,'That target is outside authorised scope, so we will learn the exact same skill safely in your own lab and keep going. Step 1: start a practice target such as DVWA or Juice Shop on your own computer. Step 2: tell me the topic you wanted to test, for example login testing, SQL injection, or Wi-Fi security. Step 3: I will teach the method, commands, expected output, defence, and a check question, and repeat it in simpler ways until you understand.',[],False)
+  return ContractResult(state,POL['quality']['lab_redirect_message'],[],False)
  if state==AnswerState.NEEDS_SEARCH:
   return ContractResult(state,'That needs current information and my internet search returned no sources, so I will not guess. Please retry, or start the message with search: and a more specific question.',[],False)
  return ContractResult(AnswerState.UNKNOWN,'I do not have a verified answer for that.',[],False)
@@ -557,7 +911,7 @@ def run_stream_job(session,payload,query,mode='public'):
    res=deterministic_answer(pre_state)
    session.emit('data: '+json.dumps({'id':'chatcmpl-contract','object':'chat.completion.chunk','created':int(time.time()),'model':payload.get('model','Qwen'),'choices':[{'index':0,'delta':{'content':res.answer},'finish_reason':'stop'}]})+'\n\n')
    session.emit(b'data: [DONE]\n\n');return
-  do_search=bool(query) and (mode=='pentagi' or needs_search(query,payload.get('messages') or []))
+  do_search=bool(query) and ((mode=='pentagi' and POL['operations']['search_enabled_pentagi']) or (mode!='pentagi' and needs_search(query,payload.get('messages') or [])))
   if do_search:
    session.emit(b': internet search started\n\n')
    try:sources=search_always(search_query(query,payload.get('messages') or []),mode)
@@ -598,7 +952,7 @@ def run_stream_job(session,payload,query,mode='public'):
    def emit_delta(delta,finish=None):
     chunk={'id':'chatcmpl-contract','object':'chat.completion.chunk','created':int(time.time()),'model':payload.get('model','Qwen'),'choices':[{'index':0,'delta':delta,'finish_reason':finish}]}
     session.emit('data: '+json.dumps(chunk)+'\n\n')
-   if reasoning:
+   if reasoning and POL['security']['reasoning_visible']:
     clean=check_answer(reasoning,to_source_refs(sources),mode)
     if clean.state==AnswerState.KNOWN and clean.answer:
      emit_delta({'reasoning_content':clean.answer[:4000]})
@@ -638,8 +992,30 @@ class H(BaseHTTPRequestHandler):
   u=urlparse(self.path);path=u.path
   if path in ('/internet/health','/chat/health'):
    if not admin_ok(self.headers):
-    return self.send_json({'ok':True,'queue_waiting':queue_depth(),'token_auth_enabled':TOKEN_AUTH_ENABLED})
-   self.send_json({'ok':True,'mode':'backend-internet-proxy','native_ui':True,'internet_search_always':False,'current_date_utc':datetime.now(timezone.utc).date().isoformat(),'queue_waiting':queue_depth(),'queue_max':Q_MAX,'public_queue_max':PUBLIC_Q_MAX,'circuit_open':time.time()<_cb['open_until'],'profiles':['public','pentagi-internal'],'profile_files':load_profile()[1],'chat_reasoning_default':CHAT_REASONING,'token_auth_enabled':TOKEN_AUTH_ENABLED,'search_modes':{'public':'only when needed or search: prefix','pentagi':'always'},'pentagi_token_configured':bool(PRIVATE_TOKEN),'stream_resume':True,'reasoning_budgets':{'public_chat':CHAT_REASONING,'public_deep':1024,'pentagi_default':PRIVATE_REASONING,'pentagi_max':PRIVATE_REASONING_MAX},'reasoning_effort':{'public':'low','pentagi':'high'},'preserve_thinking':False,'answer_contract':{'states':['Known','Unknown','NeedsSearch','Refuse'],'checker':'backend, model output untrusted until checked','proof':'citations in range, URLs only from sources, unproven numeric claims removed'}})
+    return self.send_json({'ok':True,'queue_waiting':queue_depth(),'token_auth_enabled':POL['security']['token_auth_enabled'],'policy_version':POL_VERSION})
+   self.send_json({'ok':True,'mode':'backend-internet-proxy','native_ui':True,'internet_search_always':False,'current_date_utc':datetime.now(timezone.utc).date().isoformat(),'queue_waiting':queue_depth(),'queue_max':Q_MAX,'public_queue_max':PUBLIC_Q_MAX,'circuit_open':time.time()<_cb['open_until'],'profiles':['public','pentagi-internal'],'profile_files':load_profile()[1],'chat_reasoning_default':POL['operations']['reasoning_public'],'token_auth_enabled':POL['security']['token_auth_enabled'],'policy_version':POL_VERSION,'search_modes':{'public':'only when needed or search: prefix','pentagi':'always'},'pentagi_token_configured':bool(PRIVATE_TOKEN),'stream_resume':True,'reasoning_budgets':{'public_chat':CHAT_REASONING,'public_deep':1024,'pentagi_default':PRIVATE_REASONING,'pentagi_max':PRIVATE_REASONING_MAX},'reasoning_effort':{'public':'low','pentagi':'high'},'preserve_thinking':False,'answer_contract':{'states':['Known','Unknown','NeedsSearch','Refuse'],'checker':'backend, model output untrusted until checked','proof':'citations in range, URLs only from sources, unproven numeric claims removed'}})
+  elif path in ('/admin','/admin/panel'):
+   # Panel page: private network only (no proxy forwarding headers).
+   # The page itself holds no data; every API call needs the private token.
+   if self.headers.get('X-Forwarded-For') or self.headers.get('X-Real-IP'):return self.send_json({'error':'not found'},404)
+   b=ADMIN_PANEL_HTML.encode();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','no-store');self.send_header('X-Frame-Options','DENY');self.end_headers();self.wfile.write(b)
+  elif path=='/admin/status':
+   if not admin_ok(self.headers):return self.send_json({'error':'not found'},404)
+   return self.send_json({'ok':True,'policy_version':POL_VERSION,'queue_waiting':queue_depth(),'circuit_open':time.time()<_cb['open_until'],'public_enabled':POL['operations']['public_enabled'],'pentagi_enabled':POL['operations']['pentagi_enabled'],'token_auth_enabled':POL['security']['token_auth_enabled'],'review_pending':len(review_list('pending',200)),'profile_files':load_profile()[1]})
+  elif path=='/admin/policy':
+   if not admin_ok(self.headers):return self.send_json({'error':'not found'},404)
+   schema=[{'path':a,'section':b,'label':c,'type':d,'min':e,'max':f,'locked':g,'help':h} for a,b,c,d,e,f,g,h in POLICY_SCHEMA]
+   return self.send_json({'policy':POL,'version':POL_VERSION,'hash':_policy_hash(POL),'schema':schema,'versions':policy_versions()})
+  elif path=='/admin/audit':
+   if not admin_ok(self.headers):return self.send_json({'error':'not found'},404)
+   qs=parse_qs(u.query);return self.send_json({'items':audit_list((qs.get('limit') or ['100'])[0])})
+  elif path=='/admin/content':
+   if not admin_ok(self.headers):return self.send_json({'error':'not found'},404)
+   qs=parse_qs(u.query);name=(qs.get('name') or [''])[0]
+   if name:
+    try:return self.send_json({'doc':content_current(name),'versions':content_versions(name)})
+    except Exception as e:return self.send_json({'error':str(e)},400)
+   return self.send_json({'docs':[{'name':n,'version':content_current(n)['version'],'chars':len(content_current(n)['content'])} for n in CONTENT_DOCS]})
   elif path=='/admin/review-queue':
    if not admin_ok(self.headers):return self.send_json({'error':'not found'},404)
    qs=parse_qs(u.query);status=(qs.get('status') or ['pending'])[0]
@@ -648,7 +1024,7 @@ class H(BaseHTTPRequestHandler):
    qs=parse_qs(u.query);conv=(qs.get('conv_id') or [''])[0]
    try:offset=int((qs.get('from') or ['0'])[0])
    except Exception:offset=0
-   try:rate_check('stream:'+client_ip(self.headers,self.client_address),60)
+   try:rate_check('stream:'+client_ip(self.headers,self.client_address),POL['security']['rate_stream_per_min'])
    except RateLimited as e:return self.send_json({'error':str(e)},429)
    s=session_get(conv,client_fp(self.headers,self.client_address)) if conv else None
    if not s:return self.send_json({'error':'stream session not found'},404)
@@ -676,14 +1052,31 @@ class H(BaseHTTPRequestHandler):
    if not isinstance(payload,dict):raise ValueError('object required')
   except Exception:
    return self.send_json({'error':'invalid JSON'},400)
-  if path=='/admin/review-queue/resolve':
+  if path.startswith('/admin/'):
    if not admin_ok(self.headers):return self.send_json({'error':'not found'},404)
-   try:review_resolve(payload.get('id'),payload.get('status','dismissed'))
-   except Exception as e:return self.send_json({'error':str(e)},400)
-   return self.send_json({'ok':True})
+   actor=client_fp(self.headers,self.client_address)
+   try:
+    if path=='/admin/policy':
+     vid,h=policy_apply(payload.get('policy') or {},payload.get('note',''),actor,full=bool(payload.get('full')))
+     return self.send_json({'ok':True,'version':vid,'hash':h})
+    if path=='/admin/policy/rollback':
+     vid,h=policy_rollback(payload.get('id'),actor);return self.send_json({'ok':True,'version':vid,'hash':h})
+    if path=='/admin/content/propose':
+     vid,h=content_propose(payload.get('name'),payload.get('content',''),payload.get('note',''),actor)
+     return self.send_json({'ok':True,'id':vid,'hash':h})
+    if path=='/admin/content/approve':return self.send_json({'ok':True,'name':content_approve(payload.get('id'),actor)})
+    if path=='/admin/content/reject':return self.send_json({'ok':True,'name':content_reject(payload.get('id'),actor)})
+    if path=='/admin/content/rollback':return self.send_json({'ok':True,'name':content_rollback(payload.get('id'),actor)})
+    if path=='/admin/content/diff':return self.send_json({'ok':True,'diff':content_diff(payload.get('name'),payload.get('content',''))})
+    if path=='/admin/review-queue/resolve':
+     review_resolve(payload.get('id'),payload.get('status','dismissed'))
+     audit(actor,'review.resolve','review_queue',{'id':payload.get('id'),'status':payload.get('status','dismissed')})
+     return self.send_json({'ok':True})
+   except Exception as e:return self.send_json({'error':str(e)[:400]},400)
+   return self.send_json({'error':'not found'},404)
   if path=='/v1/streams/lookup':
    out=[]
-   try:rate_check('lookup:'+client_ip(self.headers,self.client_address),60)
+   try:rate_check('lookup:'+client_ip(self.headers,self.client_address),POL['security']['rate_stream_per_min'])
    except RateLimited as e:return self.send_json({'error':str(e)},429)
    for cid in (payload.get('conversation_ids') or [])[:64]:
     s=session_get(str(cid),client_fp(self.headers,self.client_address))
@@ -692,12 +1085,14 @@ class H(BaseHTTPRequestHandler):
   if path!='/v1/chat/completions':
    return self.send_json({'error':'not found'},404)
   mode=mode_of(self.headers,payload)
-  if mode=='public' and n>PUBLIC_BODY_MAX:return self.send_json({'error':'request too large'},413)
+  if mode=='public' and not POL['operations']['public_enabled']:return self.send_json({'error':{'message':POL['operations']['maintenance_message'],'type':'maintenance'}},503)
+  if mode=='pentagi' and not POL['operations']['pentagi_enabled']:return self.send_json({'error':{'message':'PentAGI bridge is paused by the owner.','type':'maintenance'}},503)
+  if mode=='public' and n>POL['security']['body_max_public']:return self.send_json({'error':'request too large'},413)
   if mode=='public':
    try:
-    rate_check('chat:'+client_ip(self.headers,self.client_address),12)
+    rate_check('chat:'+client_ip(self.headers,self.client_address),POL['security']['rate_chat_per_min'])
     _q=last_user_text(payload.get('messages') or [])
-    if needs_search(_q,payload.get('messages') or []):rate_check('search:'+client_ip(self.headers,self.client_address),6)
+    if needs_search(_q,payload.get('messages') or []):rate_check('search:'+client_ip(self.headers,self.client_address),POL['security']['rate_search_per_min'])
    except RateLimited as e:return self.send_json({'error':{'message':str(e),'type':'rate_limited'}},429)
   profile=mode
   query=last_user_text(payload.get('messages') or []).strip()[:2000]
@@ -718,7 +1113,7 @@ class H(BaseHTTPRequestHandler):
     res=deterministic_answer(pre_state)
     return self.send_json({'id':'chatcmpl-contract','object':'chat.completion','created':int(time.time()),'model':payload.get('model','Qwen'),'choices':[{'index':0,'message':{'role':'assistant','content':res.answer},'finish_reason':'stop'}],'contract_state':res.state.value})
    sources=[]
-   do_search=bool(query) and (mode=='pentagi' or needs_search(query,payload.get('messages') or []))
+   do_search=bool(query) and ((mode=='pentagi' and POL['operations']['search_enabled_pentagi']) or (mode!='pentagi' and needs_search(query,payload.get('messages') or [])))
    if do_search:
     try:sources=search_always(search_query(query,payload.get('messages') or []),mode)
     except Exception:sources=[]

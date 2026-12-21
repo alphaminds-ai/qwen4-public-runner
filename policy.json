@@ -1,0 +1,55 @@
+{
+  "operations": {
+    "public_enabled": true,
+    "maintenance_message": "Qwen is paused for maintenance. Please try again later.",
+    "pentagi_enabled": true,
+    "search_enabled_public": true,
+    "search_enabled_pentagi": true,
+    "queue_public_max": 2,
+    "queue_pentagi_max": 8,
+    "reasoning_public": 128,
+    "reasoning_deep": 1024,
+    "reasoning_pentagi": 8192,
+    "answer_cap_public": 640,
+    "answer_cap_deep": 1024,
+    "search_source_limit": 5,
+    "source_text_chars_public": 1200,
+    "source_text_chars_pentagi": 3500
+  },
+  "security": {
+    "admin_auth_required": true,
+    "audit_enabled": true,
+    "health_detail_public": false,
+    "token_auth_enabled": false,
+    "review_queue_enabled": true,
+    "reasoning_visible": true,
+    "rate_chat_per_min": 12,
+    "rate_search_per_min": 6,
+    "rate_stream_per_min": 60,
+    "body_max_public": 262144,
+    "msg_max_chars": 8000,
+    "history_max_chars": 60000,
+    "history_max_msgs": 40,
+    "custom_boundary_patterns": [],
+    "custom_private_leak_terms": []
+  },
+  "quality": {
+    "boundary_core_enabled": true,
+    "check_invented_urls": true,
+    "check_citation_range": true,
+    "check_citation_support": true,
+    "check_numeric_claims": true,
+    "check_private_leaks": true,
+    "check_false_claims": true,
+    "citation_required": true,
+    "unknown_message": "I do not have a verified answer for that. Please ask in a different way, or start the message with search: so I can check current sources.",
+    "lab_redirect_message": "That target is outside authorised scope, so we will learn the exact same skill safely in your own lab and keep going. Step 1: start a practice target such as DVWA or Juice Shop on your own computer. Step 2: tell me the topic you wanted to test, for example login testing, SQL injection, or Wi-Fi security. Step 3: I will teach the method, commands, expected output, defence, and a check question, and repeat it in simpler ways until you understand.",
+    "profile_enabled": {
+      "SOUL": true,
+      "MEMORY": true,
+      "SKILLS": true,
+      "TASK": true,
+      "CURRICULUM": true
+    }
+  }
+}

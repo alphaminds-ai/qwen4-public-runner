@@ -6,6 +6,9 @@ FROM python:3.12-slim
 RUN useradd -u 10001 -m qwen && mkdir -p /app/profile /data && chown -R qwen:qwen /app /data
 COPY backend/app.py /app/app.py
 COPY checker/check.py /app/check.py
+COPY policy.json /app/policy.json
+COPY ADMIN-PLAN.md /app/ADMIN-PLAN.md
+COPY admin/ /app/admin/
 COPY fixtures/profile/ /app/profile/
 USER 10001
 ENV QWEN_PROFILE_DIR=/app/profile HISTORY_DB=/data/history.db QWEN_TOKEN_AUTH_ENABLED=false

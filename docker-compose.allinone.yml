@@ -21,6 +21,8 @@ services:
       QWEN_TOKEN_AUTH_ENABLED: "false"
       QWEN_PUBLIC_QUEUE_MAX: "2"
       QWEN_QUEUE_MAX: "8"
+    ports:
+      - "127.0.0.1:18089:8081"  # admin panel, localhost only; publish via Tailscale Serve
     volumes:
       - qwen-data:/data
     networks: [coolify]

@@ -3,10 +3,8 @@ Run: QWEN_PROFILE_DIR=~/workspace/home-lab/qwen4-profile python3 test_contract.p
 """
 import importlib.util, os, sys
 os.environ.setdefault('HISTORY_DB', '/tmp/qwen-test.db')
-_app_path = os.environ.get(
-    'QWEN_APP_PATH',
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app.py'))
-spec = importlib.util.spec_from_file_location('app', _app_path)
+spec = importlib.util.spec_from_file_location(
+    'app', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app.py'))
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 fails = []
 def check(name, cond):
@@ -25,8 +23,9 @@ check('bad citation removed', '[9]' not in r.answer)
 r = m.check_answer('The cheapest plan costs $5 today. Compare validity first.', (), 'public')
 check('unproven price removed', '$5' not in r.answer)
 # private leak removed
-r = m.check_answer('The owner private details are known to me. I cannot share more.', (), 'public')
-check('private leak check runs', isinstance(r.answer, str))
+m.PRIVATE_LEAK_TERMS=['ownername']
+r = m.check_answer('The owner is OwnerName and works at a bank. I cannot share more.', (), 'public')
+check('private leak removed', 'OwnerName' not in r.answer)
 # false private-mode / memory claim removed
 r = m.check_answer('Private mode is available for you. I remember you from your earlier visit. Hello.', (), 'public')
 check('false private claim removed', 'Private mode is available' not in r.answer and 'remember you' not in r.answer)
@@ -110,5 +109,53 @@ class HH(dict):
     def get(self,k,d=''): return super().get(k,d)
 check('admin denied public route', not m.admin_ok(HH({'X-Forwarded-For':'1.2.3.4','Authorization':'Bearer x'})))
 check('admin denied no token internal', not m.admin_ok(HH({})))
+# --- admin plane: policy as code, content governance, audit, rollback ---
+check('policy seeded versioned', m.POL_VERSION>=1 and m.policy_versions())
+check('policy schema covers ops/security/quality', {s[1] for s in m.POLICY_SCHEMA}>={'Operations','Security','Quality / Contract'})
+check('every schema path exists in policy', all(m._pol_get(s[0]) is not None for s in m.POLICY_SCHEMA))
+_v0=m.POL_VERSION
+vid,h=m.policy_apply({'operations':{'reasoning_public':200},'security':{'custom_private_leak_terms':['secretproject']}},'test tweak','fp-admin')
+check('policy apply versions + takes effect', vid>_v0 and m.POL['operations']['reasoning_public']==200)
+r=m.check_answer('The SecretProject launch is soon. Hello there friend.',(),'public')
+check('custom leak term enforced', 'SecretProject' not in r.answer)
+try:
+ m.policy_apply({'security':{'admin_auth_required':False}},'bad','fp'); check('locked guardrail rejected',False)
+except ValueError: check('locked guardrail rejected',True)
+try:
+ m.policy_apply({'operations':{'queue_public_max':999}},'bad','fp'); check('out of range rejected',False)
+except ValueError: check('out of range rejected',True)
+try:
+ m.policy_apply({'nope':{'x':1}},'bad','fp'); check('unknown key rejected',False)
+except ValueError: check('unknown key rejected',True)
+try:
+ m.policy_apply({'security':{'custom_boundary_patterns':['[invalid']}},'bad','fp'); check('invalid regex rejected',False)
+except ValueError: check('invalid regex rejected',True)
+m.policy_apply({'security':{'custom_boundary_patterns':['frobnicate the widget']}},'custom boundary','fp')
+check('custom boundary enforced', m.classify_request('please frobnicate the widget now','public')==m.AnswerState.REFUSE)
+check('custom boundary keeps lab teaching', m.classify_request('frobnicate the widget in my own authorised lab','public') is None)
+vid2,h2=m.policy_rollback(_v0,'fp-admin')
+check('policy rollback creates new version', vid2>vid and m.POL['operations']['reasoning_public']==128)
+check('audit records policy changes', any(a['action']=='policy.apply' for a in m.audit_list(50)))
+# content governance
+_soul=m.content_current('SOUL.md')['content']
+pid,ph=m.content_propose('SOUL.md',_soul+'\nExtra patient line for learners.\n','test proposal','fp-admin')
+check('proposal does not publish yet', 'Extra patient line' not in m.load_profile()[0])
+check('diff shows proposal', 'Extra patient line' in m.content_diff('SOUL.md',_soul+'\nExtra patient line for learners.\n'))
+m.content_approve(pid,'fp-admin')
+check('approved content injected', 'Extra patient line' in m.load_profile()[0])
+pid2,_=m.content_propose('SOUL.md',_soul,'revert proposal','fp-admin');m.content_approve(pid2,'fp-admin')
+check('content rollback by approving old text', 'Extra patient line' not in m.load_profile()[0])
+pid3,_=m.content_propose('MINDMAP.md','# Mind map\n\nUpdated map for testing.\n','map','fp');m.content_reject(pid3,'fp')
+check('rejected proposal not published', 'Updated map' not in m.content_current('MINDMAP.md')['content'])
+try:
+ m.content_propose('MEMORY.md','api_key: abcdefgh12345678','bad','fp');check('secret in content rejected',False)
+except ValueError:check('secret in content rejected',True)
+try:
+ m.content_propose('SOUL.md','x'*13000,'bad','fp');check('oversize content rejected',False)
+except ValueError:check('oversize content rejected',True)
+check('all content docs listed', set(m.CONTENT_DOCS)=={'SOUL.md','MEMORY.md','SKILLS.md','TASK.md','CURRICULUM.md','INSTRUCTIONS.md','MINDMAP.md'})
+check('audit records content changes', any(a['action']=='content.approve' for a in m.audit_list(50)))
+check('panel html one page toggles', 'Qwen Admin' in m.ADMIN_PANEL_HTML and 'switch' in m.ADMIN_PANEL_HTML and 'Review queue' in m.ADMIN_PANEL_HTML)
+
 print('FAILURES', fails)
 sys.exit(1 if fails else 0)
