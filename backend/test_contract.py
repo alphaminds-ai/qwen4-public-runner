@@ -202,8 +202,24 @@ r=m.check_answer('I am not sure what "Pentagi" means. Did you mean Pentagon, the
 check('pentagon confusion repaired', 'Pentagon' not in r.answer and 'autonomous lab agent' in r.answer)
 check('pentagi search-failure falls back to profile', 'pent' in open(m.__file__).read().split('NeedsSearch. Current-fact')[0][-400:].lower())
 _pl=m.prepare({'messages':[{'role':'user','content':'hi'}],'max_tokens':100},'pentagi','pentagi','hi')
-check('pentagi prepare keeps answer room', _pl['max_tokens']>=1024)
-# Stream sessions survive redeploy/restart (owner screenshot 2026-12-21
+# 8192 thinking per PentAGI step timed out setup and clogged the queue
+# (2026-12-21); per-call thinking is capped, answer room stays.
+check('pentagi prepare caps thinking per call', _pl['thinking_budget_tokens']<=256 and _pl['max_tokens']>=1024)
+_pl=m.prepare({'messages':[{'role':'user','content':'hi'}]},'pentagi','pentagi','hi')
+check('pentagi prepare answer room', _pl['thinking_budget_tokens']<=1024 and _pl['max_tokens']>=2048)
+# PentAGI setup micro-calls answer instantly, never via search/deep thinking
+_sa=m.pentagi_setup_answer({'messages':[{'role':'user','content':'You are a precise Docker Image Selector. default to `vxcontrol/kali-linux` <input>check site</input> Docker image:'}]})
+check('pentagi setup image instant', _sa['choices'][0]['message']['content']=='vxcontrol/kali-linux')
+_sa=m.pentagi_setup_answer({'messages':[{'role':'user','content':'You are a Language Detector that identifies the appropriate natural language <input>hello</input> Language:'}]})
+check('pentagi setup language instant', _sa['choices'][0]['message']['content']=='English')
+_sa=m.pentagi_setup_answer({'messages':[{'role':'user','content':'Check my own website headers'}]})
+check('pentagi normal call not hijacked', _sa is None)
+check('pentagi tool call is fast', m.pentagi_fast({'tools':[{'type':'function'}]}))
+# Main Assistant prompt is large and contains tool-use examples; the setup
+# fast-path must never hijack it (empty-response retries, 2026-12-21).
+_big='You are the PentAGI assistant. '+'x'*7000+' calls functions when requested three times in parallel'
+check('pentagi assistant prompt not hijacked', m.pentagi_setup_answer({'messages':[{'role':'system','content':_big}],'tools':[{'type':'function','function':{'name':'terminal','parameters':{'properties':{'input':{}}}}}]}) is None)
+# Stream sessions survive redeploy/restart (Sohail screenshot 2026-12-21
 # 20:42 "session is gone"): persisted buffer replays after memory wipe,
 # interrupted session closes gracefully, owner check still applies.
 _rs=m.Session('restart::done','public','fp-owner');m.session_put(_rs)
@@ -219,5 +235,31 @@ _got=m.session_get('restart::cut','fp-owner')
 check('interrupted session graceful resume', _got is not None and _got.done and b'partial' in bytes(_got.buf) and b'server restarted' in bytes(_got.buf) and bytes(_got.buf).rstrip().endswith(b'data: [DONE]'))
 check('legacy or browser fp accepted', m.session_get('restart::done',('fp-new-browser','fp-owner')) is not None)
 check('unknown session still not found', m.session_get('restart::never','fp-owner') is None)
+# Empty-response / reflector recursion (screenshot 2026-12-21 20:56):
+# tool history preserved, setup fast-path cannot hijack agent calls,
+# reasoning-only replies rescued, invalid tool calls dropped, agent
+# content never replaced by checker Unknown, never returns empty shape.
+_hist=[{'role':'system','content':'You are the PentAGI assistant.'},
+ {'role':'user','content':'check my site'},
+ {'role':'assistant','content':None,'tool_calls':[{'id':'call_1','type':'function','function':{'name':'terminal','arguments':'{"input":"curl -I https://techxchange.dev"}'}}]},
+ {'role':'tool','tool_call_id':'call_1','content':'HTTP/2 200'}]
+_pl=m.prepare({'messages':_hist,'tools':[{'type':'function','function':{'name':'terminal','parameters':{'properties':{'input':{}}}}}]},'pentagi','pentagi','check my site')
+check('pentagi tool history preserved', [x['role'] for x in _pl['messages']]==['system','user','assistant','tool'] and _pl['messages'][2]['tool_calls'][0]['function']['name']=='terminal' and _pl['messages'][3]['tool_call_id']=='call_1')
+_pl=m.prepare({'messages':_hist},'public','public','check my site')
+check('public tool history still dropped', all(x['role'] in ('user','assistant') for x in _pl['messages']) and all('tool_calls' not in x for x in _pl['messages']))
+check('setup fastpath no agent hijack small', m.pentagi_setup_answer({'messages':[{'role':'system','content':'You are the assistant. calls functions when requested three times in parallel'},{'role':'user','content':'go'},{'role':'assistant','content':'ok'}],'tools':[{'type':'function','function':{'name':'terminal'}}]}) is None)
+check('setup fastpath marker not at start', m.pentagi_setup_answer({'messages':[{'role':'system','content':'x'*500+' Docker Image Selector default to `vxcontrol/kali-linux`'}]}) is None)
+_tools=[{'type':'function','function':{'name':'terminal','parameters':{'properties':{'input':{}}}}}]
+_d,_i=m.normalize_agent_response({'choices':[{'message':{'role':'assistant','content':'','reasoning_content':'<think>plan</think>Headers look fine.'},'finish_reason':'stop'}]},{'tools':_tools},[],'pentagi')
+check('reasoning-only rescued to content', not _i['empty'] and 'Headers look fine' in _d['choices'][0]['message']['content'] and 'reasoning_content' not in _d['choices'][0]['message'])
+_d,_i=m.normalize_agent_response({'choices':[{'message':{'role':'assistant','content':None,'tool_calls':[{'type':'function','function':{'name':'terminal','arguments':{'input':'id'}}}]},'finish_reason':'stop'}]},{'tools':_tools},[],'pentagi')
+_tc=_d['choices'][0]['message']['tool_calls'][0]
+check('tool call normalised', _d['choices'][0]['finish_reason']=='tool_calls' and _tc['id'] and _tc['function']['arguments']=='{"input": "id"}' and _d['choices'][0]['message']['content']=='')
+_d,_i=m.normalize_agent_response({'choices':[{'message':{'role':'assistant','content':'','tool_calls':[{'id':'c1','type':'function','function':{'name':'get_number','arguments':'{}'}}]},'finish_reason':'tool_calls'}]},{'tools':_tools},[],'pentagi')
+check('hallucinated tool call dropped empty flagged', _i['empty'] and _i['dropped_tool_calls']==1 and 'tool_calls' not in _d['choices'][0]['message'])
+_d,_i=m.normalize_agent_response({'choices':[{'message':{'role':'assistant','content':'Found 3 headers, TLS 1.3, risk 20% lower.'},'finish_reason':'stop'}]},{'tools':_tools},[],'pentagi')
+check('pentagi numeric content not checker-mangled', _d['choices'][0]['message']['content'].startswith('Found 3 headers'))
+_d,_i=m.normalize_agent_response({},{'tools':_tools},[],'pentagi')
+check('missing choices flagged empty not crash', _i['empty'] and len(_d['choices'])==1)
 print('FAILURES', fails)
 sys.exit(1 if fails else 0)
