@@ -261,5 +261,17 @@ _d,_i=m.normalize_agent_response({'choices':[{'message':{'role':'assistant','con
 check('pentagi numeric content not checker-mangled', _d['choices'][0]['message']['content'].startswith('Found 3 headers'))
 _d,_i=m.normalize_agent_response({},{'tools':_tools},[],'pentagi')
 check('missing choices flagged empty not crash', _i['empty'] and len(_d['choices'])==1)
+
+# --- perf optimisations 2026-12-21 (slow response) ---
+check('perf: general chat lean profile', 'CURRICULUM' not in m.load_profile('hello there',full=False)[0] and 'SOUL' in m.load_profile('hello there',full=False)[0])
+check('perf: teaching chat full profile', 'CURRICULUM' in m.load_profile('teach me nmap in my lab',full=False)[0])
+check('perf: pentagi question full profile', 'SKILL' in m.load_profile('what is PentAGI',full=False)[0])
+_gp=m.prepare({'messages':[{'role':'user','content':'hello'}]},'public','public','hello')
+check('perf: greeting small budget', _gp['thinking_budget_tokens']<=32 and _gp['max_tokens']<=288)
+_tp=m.prepare({'messages':[{'role':'user','content':'check'}],'tools':[{'type':'function','function':{'name':'terminal','parameters':{'properties':{'input':{}}}}}]},'pentagi','pentagi','check')
+check('perf: pentagi tool budget capped 256', _tp['thinking_budget_tokens']<=256)
+check('perf: parallel search fetch', 'ThreadPoolExecutor' in open(m.__file__).read())
+print('perf checks done')
+
 print('FAILURES', fails)
 sys.exit(1 if fails else 0)
