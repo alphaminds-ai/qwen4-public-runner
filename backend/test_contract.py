@@ -157,5 +157,9 @@ check('all content docs listed', set(m.CONTENT_DOCS)=={'SOUL.md','MEMORY.md','SK
 check('audit records content changes', any(a['action']=='content.approve' for a in m.audit_list(50)))
 check('panel html one page toggles', 'Qwen Admin' in m.ADMIN_PANEL_HTML and 'switch' in m.ADMIN_PANEL_HTML and 'Review queue' in m.ADMIN_PANEL_HTML)
 
+check('tailnet forwarded admin allowed with token', m.internal_call(HH({'X-Forwarded-For':'100.100.1.2'})))
+check('public forwarded admin blocked', not m.internal_call(HH({'X-Forwarded-For':'8.8.8.8'})))
+check('direct internal admin allowed', m.internal_call(HH({})))
+
 print('FAILURES', fails)
 sys.exit(1 if fails else 0)

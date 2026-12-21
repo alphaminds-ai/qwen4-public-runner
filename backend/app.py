@@ -34,11 +34,22 @@ def review_list(status='pending',limit=50):
 def review_resolve(rid,status):
  if status not in ('approved_lab','dismissed','pending'):raise ValueError('bad status')
  c=db();c.execute('UPDATE review_queue SET status=? WHERE id=?',(status,int(rid)));c.commit();c.close()
+def internal_call(headers):
+ # Internal = direct container-network call, or Tailscale Serve call whose
+ # forwarded address is inside the tailnet range 100.64.0.0/10. A public
+ # proxy forwards a public address, so the public route can never qualify.
+ xff=(headers.get('X-Forwarded-For') or '').split(',')[0].strip()
+ xri=(headers.get('X-Real-IP') or '').strip()
+ if not xff and not xri:return True
+ for cand in (xff,xri):
+  if not cand:continue
+  try:
+   if ipaddress.ip_address(cand) in ipaddress.ip_network('100.64.0.0/10'):return True
+  except Exception:pass
+ return False
 def admin_ok(headers):
- # Admin only: internal container-network call + valid private token.
- # Public route can never reach the review queue.
- internal=not headers.get('X-Forwarded-For') and not headers.get('X-Real-IP')
- return internal and token_valid(headers)
+ # Admin only: private-network call + valid private token.
+ return internal_call(headers) and token_valid(headers)
 
 
 # Priority single-generation queue: private (owner/PentAGI) jumps ahead of
@@ -997,7 +1008,7 @@ class H(BaseHTTPRequestHandler):
   elif path in ('/admin','/admin/panel'):
    # Panel page: private network only (no proxy forwarding headers).
    # The page itself holds no data; every API call needs the private token.
-   if self.headers.get('X-Forwarded-For') or self.headers.get('X-Real-IP'):return self.send_json({'error':'not found'},404)
+   if not internal_call(self.headers):return self.send_json({'error':'not found'},404)
    b=ADMIN_PANEL_HTML.encode();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','no-store');self.send_header('X-Frame-Options','DENY');self.end_headers();self.wfile.write(b)
   elif path=='/admin/status':
    if not admin_ok(self.headers):return self.send_json({'error':'not found'},404)
