@@ -1,0 +1,35 @@
+# All-in-one Qwen frontend package for Coolify (deploy through Coolify only).
+# One container carries: public chat backend, soul/memory/skills/task/
+# curriculum profile, contract checker, admission+priority queue, stream
+# resume, search grounding, and the PentAGI internal bridge route
+# (valid token + direct container-network call, priority, 8192 reasoning).
+# Model and PentAGI remain separate services on the same Coolify network.
+services:
+  qwen-allinone:
+    build: .
+    container_name: qwen-allinone
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    user: "10001:10001"
+    tmpfs: [/tmp]
+    environment:
+      QWEN_BASE_URL: ${QWEN_BASE_URL:-http://llama-vulkan:8080}
+      SEARXNG_BASE_URL: ${SEARXNG_BASE_URL:-http://searxng:8080}
+      QWEN_PRIVATE_TOKEN: ${QWEN_PRIVATE_TOKEN:-}
+      QWEN_TOKEN_AUTH_ENABLED: "false"
+      QWEN_PUBLIC_QUEUE_MAX: "2"
+      QWEN_QUEUE_MAX: "8"
+    volumes:
+      - qwen-data:/data
+    networks: [coolify]
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 512M, pids: 128}
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+volumes: {qwen-data: {}}
+networks:
+  coolify: {external: true}

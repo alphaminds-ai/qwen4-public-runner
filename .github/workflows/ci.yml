@@ -17,3 +17,5 @@ jobs:
         env:
           QWEN_PROFILE_DIR: ${{ github.workspace }}/fixtures/profile
         run: python3 backend/test_contract.py
+      - name: All-in-one container build
+        run: docker build -t qwen-allinone .
