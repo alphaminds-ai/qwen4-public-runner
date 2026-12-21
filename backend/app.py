@@ -637,7 +637,7 @@ class H(BaseHTTPRequestHandler):
  def do_GET(self):
   u=urlparse(self.path);path=u.path
   if path in ('/internet/health','/chat/health'):
-   if self.headers.get('X-Forwarded-For') or self.headers.get('X-Real-IP'):
+   if not admin_ok(self.headers):
     return self.send_json({'ok':True,'queue_waiting':queue_depth(),'token_auth_enabled':TOKEN_AUTH_ENABLED})
    self.send_json({'ok':True,'mode':'backend-internet-proxy','native_ui':True,'internet_search_always':False,'current_date_utc':datetime.now(timezone.utc).date().isoformat(),'queue_waiting':queue_depth(),'queue_max':Q_MAX,'public_queue_max':PUBLIC_Q_MAX,'circuit_open':time.time()<_cb['open_until'],'profiles':['public','pentagi-internal'],'profile_files':load_profile()[1],'chat_reasoning_default':CHAT_REASONING,'token_auth_enabled':TOKEN_AUTH_ENABLED,'search_modes':{'public':'only when needed or search: prefix','pentagi':'always'},'pentagi_token_configured':bool(PRIVATE_TOKEN),'stream_resume':True,'reasoning_budgets':{'public_chat':CHAT_REASONING,'public_deep':1024,'pentagi_default':PRIVATE_REASONING,'pentagi_max':PRIVATE_REASONING_MAX},'reasoning_effort':{'public':'low','pentagi':'high'},'preserve_thinking':False,'answer_contract':{'states':['Known','Unknown','NeedsSearch','Refuse'],'checker':'backend, model output untrusted until checked','proof':'citations in range, URLs only from sources, unproven numeric claims removed'}})
   elif path=='/admin/review-queue':
