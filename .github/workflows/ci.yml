@@ -1,0 +1,19 @@
+name: qwen4-public-runner-ci
+on:
+  push:
+    branches: [main, "proposal/**"]
+  pull_request:
+jobs:
+  checker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Mind checker (secrets, personal data, size)
+        run: python3 checker/check.py
+      - name: Backend contract hallucination traps
+        env:
+          QWEN_PROFILE_DIR: ${{ github.workspace }}/fixtures/profile
+        run: python3 backend/test_contract.py
