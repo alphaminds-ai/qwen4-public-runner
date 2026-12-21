@@ -644,14 +644,22 @@ def _session_restore(conv_id):
   s.done=True;_session_persist(s)
  with _sessions_lock:_sessions[conv_id]=s
  return s
+def stream_fp(headers):
+ # Bind a stream session to the browser (user agent), NOT the IP: a
+ # phone that locks, switches Wi-Fi/mobile, or reconnects after a
+ # redeploy often returns from a new IP, and resume must still work.
+ # Conversation IDs are unguessable UUIDs from the native UI.
+ return hashlib.sha256(('stream|'+(headers.get('User-Agent') or '')).encode()).hexdigest()[:32]
 def session_get(conv_id,owner_fp=None):
- # Exact conversation ID only (no prefix matching). When owner_fp is
- # given, the session is visible only to the client that created it
- # (same forwarded IP + user agent); others get not-found.
+ # Exact conversation ID only (no prefix matching). owner_fp may be one
+ # fingerprint or a tuple of acceptable ones (new browser-only plus the
+ # legacy IP+browser form for sessions created before this change).
  with _sessions_lock:s=_sessions.get(conv_id)
  if not s:s=_session_restore(conv_id)
  if not s:return None
- if owner_fp is not None and s.owner_fp and not hmac.compare_digest(s.owner_fp,owner_fp):return None
+ if owner_fp is not None and s.owner_fp:
+  fps=owner_fp if isinstance(owner_fp,tuple) else (owner_fp,)
+  if not any(hmac.compare_digest(s.owner_fp,f) for f in fps):return None
  return s
 def session_put(s):
  with _sessions_lock:
@@ -1167,7 +1175,7 @@ class H(BaseHTTPRequestHandler):
    except Exception:offset=0
    try:rate_check('stream:'+client_ip(self.headers,self.client_address),POL['security']['rate_stream_per_min'])
    except RateLimited as e:return self.send_json({'error':str(e)},429)
-   s=session_get(conv,client_fp(self.headers,self.client_address)) if conv else None
+   s=session_get(conv,(stream_fp(self.headers),client_fp(self.headers,self.client_address))) if conv else None
    if not s:return self.send_json({'error':'stream session not found'},404)
    self.tail(s,offset)
   else:self.send_json({'error':'not found: native UI is served by llama.cpp at /'},404)
@@ -1175,7 +1183,7 @@ class H(BaseHTTPRequestHandler):
   u=urlparse(self.path)
   if u.path=='/v1/stream':
    qs=parse_qs(u.query);conv=(qs.get('conv_id') or [''])[0]
-   s=session_get(conv,client_fp(self.headers,self.client_address)) if conv else None
+   s=session_get(conv,(stream_fp(self.headers),client_fp(self.headers,self.client_address))) if conv else None
    if s:
     s.cancelled=True
     try:
@@ -1220,7 +1228,7 @@ class H(BaseHTTPRequestHandler):
    try:rate_check('lookup:'+client_ip(self.headers,self.client_address),POL['security']['rate_stream_per_min'])
    except RateLimited as e:return self.send_json({'error':str(e)},429)
    for cid in (payload.get('conversation_ids') or [])[:64]:
-    s=session_get(str(cid),client_fp(self.headers,self.client_address))
+    s=session_get(str(cid),(stream_fp(self.headers),client_fp(self.headers,self.client_address)))
     if s:out.append({'conversation_id':s.conv_id,'is_done':s.done})
    return self.send_json(out)
   if path!='/v1/chat/completions':
@@ -1241,7 +1249,7 @@ class H(BaseHTTPRequestHandler):
   if payload.get('stream'):
    conv=self.headers.get('X-Conversation-Id','').strip() or ('anon-'+secrets.token_hex(8))
    if len(conv)>200:conv=conv[:200]
-   session=Session(conv,profile,client_fp(self.headers,self.client_address));session_put(session)
+   session=Session(conv,profile,stream_fp(self.headers));session_put(session)
    threading.Thread(target=run_stream_job,args=(session,payload,query,mode),daemon=True).start()
    return self.tail(session,0)
   # Non-streaming (PentAGI): same profile, priority queue, internet grounding.

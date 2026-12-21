@@ -217,6 +217,7 @@ _ri.emit('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n')  # no finish
 with m._sessions_lock:m._sessions.pop('restart::cut',None)
 _got=m.session_get('restart::cut','fp-owner')
 check('interrupted session graceful resume', _got is not None and _got.done and b'partial' in bytes(_got.buf) and b'server restarted' in bytes(_got.buf) and bytes(_got.buf).rstrip().endswith(b'data: [DONE]'))
+check('legacy or browser fp accepted', m.session_get('restart::done',('fp-new-browser','fp-owner')) is not None)
 check('unknown session still not found', m.session_get('restart::never','fp-owner') is None)
 print('FAILURES', fails)
 sys.exit(1 if fails else 0)
