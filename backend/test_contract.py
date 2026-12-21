@@ -3,8 +3,10 @@ Run: QWEN_PROFILE_DIR=~/workspace/home-lab/qwen4-profile python3 test_contract.p
 """
 import importlib.util, os, sys
 os.environ.setdefault('HISTORY_DB', '/tmp/qwen-test.db')
-spec = importlib.util.spec_from_file_location(
-    'app', os.path.expanduser('~/workspace/home-lab/qwen-internet-frontend/app.py'))
+_app_path = os.environ.get(
+    'QWEN_APP_PATH',
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app.py'))
+spec = importlib.util.spec_from_file_location('app', _app_path)
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 fails = []
 def check(name, cond):
