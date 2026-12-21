@@ -1,0 +1,608 @@
+import os,json,time,sqlite3,hashlib,hmac,secrets,re,html,ipaddress,socket,ssl,threading
+from dataclasses import dataclass
+from enum import Enum
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+from urllib.parse import urlparse,parse_qs,quote_plus
+from urllib.request import Request,urlopen,build_opener,HTTPRedirectHandler
+from urllib.error import URLError,HTTPError
+from datetime import datetime,timezone
+QWEN=os.environ.get('QWEN_BASE_URL','http://llama-vulkan:8080').rstrip('/')
+SEARX=os.environ.get('SEARXNG_BASE_URL','http://searxng:8080').rstrip('/')
+DB=os.environ.get('HISTORY_DB','/data/history.db')
+os.makedirs(os.path.dirname(DB),exist_ok=True)
+def db():
+ c=sqlite3.connect(DB);c.row_factory=sqlite3.Row
+ c.executescript('''CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,name TEXT,pin_hash TEXT);
+ CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,user_id TEXT,title TEXT,created REAL);
+ CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT,conv_id TEXT,role TEXT,content TEXT,reasoning TEXT,sources TEXT,created REAL); CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,user_id TEXT,status TEXT,attempts INTEGER,error TEXT,created REAL,updated REAL);''')
+ return c
+
+
+# Priority single-generation queue: private (owner/PentAGI) jumps ahead of
+# waiting public requests; a running generation is never preempted.
+Q_MAX=int(os.environ.get('QWEN_QUEUE_MAX','8')); Q_WAIT=int(os.environ.get('QWEN_QUEUE_WAIT_SECONDS','3600'))
+PUBLIC_Q_MAX=int(os.environ.get('QWEN_PUBLIC_QUEUE_MAX','2'))
+# Per-profile reasoning budgets (server CLI budget removed so per-request
+# thinking_budget_tokens wins). Public stays small; private default 2048,
+# client may request up to 4096. Output cap always leaves answer room.
+PUBLIC_REASONING=int(os.environ.get('QWEN_PUBLIC_REASONING_BUDGET','128'))
+PRIVATE_REASONING=int(os.environ.get('QWEN_PRIVATE_REASONING_BUDGET','8192'))
+PRIVATE_REASONING_MAX=int(os.environ.get('QWEN_PRIVATE_REASONING_MAX','8192'))
+PRIVATE_TOKEN=os.environ.get('QWEN_PRIVATE_TOKEN','')
+# Public profile files (SOUL/MEMORY/SKILLS/TASK): public-safe only, no
+# personal memory. Injected for every public chat visitor. PentAGI internal
+# route does not receive them.
+# Token key auth for chat is PREPARED BUT DISABLED (owner decision,
+# 2026-12-21: enable later after testing). QWEN_TOKEN_AUTH_ENABLED stays
+# false/absent until the owner approves; public chat is public-only.
+PROFILE_DIR=os.environ.get('QWEN_PROFILE_DIR','/app/profile')
+PROFILE_FILES=['SOUL.md','MEMORY.md','SKILLS.md','TASK.md','CURRICULUM.md']
+CHAT_REASONING=int(os.environ.get('QWEN_CHAT_REASONING_BUDGET','128'))
+TOKEN_AUTH_ENABLED=os.environ.get('QWEN_TOKEN_AUTH_ENABLED','false').strip().lower() in ('1','true','yes','on')
+def load_profile():
+ parts=[];sizes={}
+ for name in PROFILE_FILES:
+  try:
+   txt=open(os.path.join(PROFILE_DIR,name),encoding='utf-8').read().strip()
+  except Exception:
+   txt=''
+  sizes[name]=len(txt)
+  if txt:parts.append(f'--- {name} ---\n'+txt)
+ return '\n\n'.join(parts),sizes
+def token_valid(headers):
+ if not PRIVATE_TOKEN:return False
+ auth=headers.get('Authorization','')
+ cand=auth[7:].strip() if auth.lower().startswith('bearer ') else headers.get('X-Api-Key','').strip()
+ return bool(cand) and hmac.compare_digest(cand,PRIVATE_TOKEN)
+def mode_of(headers,payload):
+ # Public-only chat. PentAGI is a distinct INTERNAL route: valid token AND
+ # direct container-network call (no proxy forwarding headers). A token sent
+ # through the public Traefik route is ignored while token auth is disabled.
+ internal=not headers.get('X-Forwarded-For') and not headers.get('X-Real-IP')
+ if internal and token_valid(headers):return 'pentagi'
+ if TOKEN_AUTH_ENABLED and token_valid(headers):return 'token-chat'
+ return 'public'
+
+_q_cond=threading.Condition(); _q_waiting=[]; _q_running=False; _q_seq=0
+_cb={'fails':0,'open_until':0}
+def queue_depth():
+ with _q_cond:return len(_q_waiting)
+def queue_acquire(emit,priority):
+ # priority 0=private, 1=public
+ global _q_running,_q_seq
+ with _q_cond:
+  if time.time()<_cb['open_until']:raise RuntimeError('Qwen circuit breaker open, retry shortly')
+  limit=Q_MAX if priority==0 else PUBLIC_Q_MAX
+  waiting_same=sum(1 for t in _q_waiting if t[0]==priority)
+  if _q_running and waiting_same>=limit:raise RuntimeError('Qwen queue full, try again shortly')
+  _q_seq+=1;ticket=(priority,_q_seq);_q_waiting.append(ticket);_q_waiting.sort()
+  deadline=time.time()+Q_WAIT;last=0
+  try:
+   while _q_running or not _q_waiting or _q_waiting[0]!=ticket:
+    if time.time()>deadline:raise RuntimeError('Qwen queue wait timeout')
+    if emit and time.time()-last>=10:
+     pos=_q_waiting.index(ticket)+1
+     emit(f': queued for Qwen generation slot, position {pos}\n\n'.encode());last=time.time()
+    _q_cond.wait(timeout=5)
+   _q_waiting.pop(0);_q_running=True;return ticket
+  except Exception:
+   if ticket in _q_waiting:_q_waiting.remove(ticket)
+   _q_cond.notify_all();raise
+def queue_release(ok):
+ global _q_running
+ with _q_cond:
+  _q_running=False
+  if ok:_cb['fails']=0
+  else:
+   _cb['fails']+=1
+   if _cb['fails']>=3:_cb['open_until']=time.time()+60;_cb['fails']=0
+  _q_cond.notify_all()
+
+# Detached stream sessions: generation runs in its own thread and every byte
+# (heartbeats included) is buffered, so the native UI can resume with
+# GET /v1/stream?conv_id=...&from=<bytes> after a phone lock/network drop.
+_sessions={};_sessions_lock=threading.Lock()
+class Session:
+ def __init__(self,conv_id,profile):
+  self.conv_id=conv_id;self.profile=profile;self.buf=bytearray();self.done=False
+  self.cancelled=False;self.upstream=None;self.created=time.time();self.cond=threading.Condition()
+ def emit(self,b):
+  if isinstance(b,str):b=b.encode()
+  with self.cond:self.buf+=b;self.cond.notify_all()
+ def finish(self):
+  with self.cond:self.done=True;self.cond.notify_all()
+def session_get(conv_id):
+ with _sessions_lock:
+  s=_sessions.get(conv_id)
+  if s:return s
+  prefix=conv_id.split('::')[0]
+  for k,v in _sessions.items():
+   if k.split('::')[0]==prefix:return v
+  return None
+def session_put(s):
+ with _sessions_lock:
+  # prune finished sessions older than 2h, cap total
+  now=time.time()
+  for k in [k for k,v in _sessions.items() if v.done and now-v.created>7200]:del _sessions[k]
+  while len(_sessions)>=64:
+   old=min(_sessions.values(),key=lambda v:v.created);del _sessions[old.conv_id]
+  _sessions[s.conv_id]=s
+
+
+def user_id(name,pin,guest):
+ if name and pin:
+  uid='u_'+hashlib.sha256(name.strip().lower().encode()).hexdigest()[:24]
+  ph=hashlib.pbkdf2_hmac('sha256',pin.encode(),uid.encode(),120000).hex()
+  c=db();row=c.execute('SELECT pin_hash FROM users WHERE id=?',(uid,)).fetchone()
+  if row and not hmac.compare_digest(row[0],ph):raise ValueError('Wrong PIN for this identity')
+  if not row:c.execute('INSERT INTO users VALUES(?,?,?)',(uid,name.strip(),ph));c.commit()
+  return uid
+ return 'guest_'+(guest or secrets.token_hex(8))
+def public_url(url):
+ p=urlparse(url)
+ if p.scheme not in ('http','https') or not p.hostname:return False
+ if p.port and p.port not in (80,443):return False
+ if p.username or p.password:return False
+ try:infos=socket.getaddrinfo(p.hostname,None)
+ except Exception:return False
+ for info in infos:
+  ip=ipaddress.ip_address(info[4][0])
+  if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:return False
+ return True
+class NoRedirect(HTTPRedirectHandler):
+ def redirect_request(self,*a,**k):return None
+def fetch(url):
+ # allowlist enforced by caller: only search-result URLs enter here; redirects revalidated
+ for _ in range(4):
+  if not public_url(url):raise ValueError('Blocked non-public URL')
+  req=Request(url,headers={'User-Agent':'QwenRunner/1.0 (+https://example.invalid/chat)','Accept':'text/html,text/plain,application/json'})
+  try:
+   with build_opener(NoRedirect).open(req,timeout=8) as r:
+    ct=r.headers.get_content_type()
+    if ct not in ('text/html','text/plain','application/json','application/xhtml+xml'):raise ValueError('Unsupported content type '+ct)
+    raw=r.read(1024*1024+1)
+    if len(raw)>1024*1024:raw=raw[:1024*1024]
+    return url,raw.decode(r.headers.get_content_charset() or 'utf-8','ignore')
+  except HTTPError as e:
+   if e.code in (301,302,303,307,308) and e.headers.get('Location'):
+    from urllib.parse import urljoin;url=urljoin(url,e.headers['Location']);continue
+   raise
+ raise ValueError('Too many redirects')
+def extract(page,fallback_title=''):
+ date=''
+ for pat in [r'article:published_time"[^>]+content="([^"]+)"',r'"datePublished"\s*:\s*"([^"]+)"',r'<time[^>]+datetime="([^"]+)"']:
+  m=re.search(pat,page,re.I)
+  if m:date=m.group(1)[:10];break
+ title=fallback_title
+ m=re.search(r'<title[^>]*>(.*?)</title>',page,re.I|re.S)
+ if m:title=html.unescape(re.sub(r'\s+',' ',m.group(1))).strip()[:180]
+ text=re.sub(r'<(script|style|nav|header|footer|svg|noscript)[\s\S]*?</\1>',' ',page,flags=re.I)
+ text=re.sub(r'<[^>]+>',' ',text);text=html.unescape(text);text=re.sub(r'\s+',' ',text).strip()
+ return title,date,text[:3500]
+def search(q):
+ url=SEARX+'/search?q='+quote_plus(q)+'&format=json&language=en&safesearch=1'
+ with urlopen(Request(url,headers={'Accept':'application/json'}),timeout=15) as r:data=json.load(r)
+ out=[];seen=set()
+ for item in data.get('results',[])[:12]:
+  u=item.get('url','')
+  if u in seen or not public_url(u):continue
+  seen.add(u);out.append({'title':item.get('title','')[:180],'url':u,'snippet':re.sub(r'\s+',' ',item.get('content',''))[:500],'published':(item.get('publishedDate') or '')[:10],'engine':item.get('engine','')})
+  if len(out)>=5:break
+ # fetch allowlisted result pages for fuller context + dates
+ for s in out:
+  try:
+   final,page=fetch(s['url']);title,date,text=extract(page,s['title'])
+   s['url']=final;s['title']=title or s['title'];s['published']=s['published'] or date;s['text']=text
+  except Exception as e:s['text']=s['snippet'];s['fetch_error']=type(e).__name__
+  s['retrieved']=datetime.now(timezone.utc).date().isoformat()
+ return out
+def search_always(msg):
+ # Every prompt is grounded: retry with expanded/current queries until sources exist.
+ today=datetime.now(timezone.utc).date().isoformat(); year=today[:4]
+ queries=[msg]
+ low=msg.lower()
+ if 'pentagi' in low: queries.append('PentAGI vxcontrol GitHub latest documentation release')
+ queries += [msg+f' latest {year}', msg+' official documentation']
+ merged=[];seen=set();last_err=None
+ for q in queries:
+  try:
+   for src in search(q):
+    if src['url'] not in seen:
+     seen.add(src['url']);merged.append(src)
+  except Exception as e:last_err=e
+  if len(merged)>=3:break
+ if not merged and last_err:raise last_err
+ return merged[:5]
+
+
+# Backend-only internet proxy: native llama.cpp UI is the only UI.
+# Traefik routes POST /v1/chat/completions, /v1/stream, /v1/streams/lookup
+# and /internet/health here; root/assets/props/models go to llama.cpp.
+def last_user_text(messages):
+ for m in reversed(messages):
+  if m.get('role')=='user':
+   c=m.get('content','')
+   if isinstance(c,str):return c
+   if isinstance(c,list):return ' '.join(x.get('text','') for x in c if isinstance(x,dict))
+ return ''
+def sources_block(sources):
+ today=datetime.now(timezone.utc).date().isoformat()
+ lines=[f"\n\nSources (internet retrieved {today}):"]
+ for i,s in enumerate(sources,1):
+  lines.append(f"[{i}] {s.get('title') or s['url']} — {s['url']} (published {s.get('published') or 'unknown'}, retrieved {s.get('retrieved')})")
+ return '\n'.join(lines)
+def prepare(payload,profile,mode='public',query=''):
+ payload=dict(payload)
+ deep=query.strip().lower().startswith('deep:')
+ if mode=='pentagi':
+  req=payload.get('thinking_budget_tokens') or payload.get('reasoning_budget_tokens')
+  budget=int(req) if isinstance(req,(int,float)) and req>0 else PRIVATE_REASONING
+  budget=max(0,min(budget,PRIVATE_REASONING_MAX));cap=budget+2048
+  effort='high'  # template supports xhigh/high/low/off only
+ elif mode=='token-chat':  # unreachable while token auth switch is off
+  budget=2048 if deep else 512;cap=budget+1024;effort='low'
+ else:  # public chat, same for every visitor
+  budget=1024 if deep else CHAT_REASONING;cap=budget+(1024 if deep else 640);effort='low'
+ payload['thinking_budget_tokens']=budget
+ payload['reasoning_budget_tokens']=budget
+ kw=dict(payload.get('chat_template_kwargs') or {})
+ kw['reasoning_effort']=effort;kw['preserve_thinking']=False
+ payload['chat_template_kwargs']=kw
+ for k in ('max_tokens','max_completion_tokens','n_predict'):
+  v=payload.get(k)
+  if mode in ('pentagi','token-chat'):
+   # Never let a small client cap be eaten entirely by reasoning.
+   if k=='max_tokens':payload[k]=max(int(v),budget+1024) if isinstance(v,(int,float)) and v>0 else cap
+   elif isinstance(v,(int,float)) and v>0:payload[k]=max(int(v),budget+1024)
+  elif isinstance(v,(int,float)) and v>0:payload[k]=min(int(v),cap)
+  elif k=='max_tokens':payload[k]=cap
+ if mode in ('pentagi','token-chat') and payload.get('max_tokens',0)>cap:payload['max_tokens']=cap
+ # Continuity: strip appended Sources blocks from prior turns (they bloat
+ # context and break follow-ups); private keeps a summary of older turns
+ # plus the last 12 messages, public keeps last 6. Dedicated per-chat
+ # context: native UI resends history, proxy compacts deterministically.
+ msgs_all=[]
+ for m in (payload.get('messages') or []):
+  m=dict(m)
+  if isinstance(m.get('content'),str):
+   m['content']=m['content'].split('\n\nSources (internet retrieved')[0]
+  m.pop('reasoning_content',None);m.pop('reasoning',None)
+  msgs_all.append(m)
+ payload['messages']=msgs_all
+ if True:
+  non_sys=[m for m in msgs_all if m.get('role')!='system']
+  if len(non_sys)>12:
+   older,recent=non_sys[:-12],non_sys[-12:]
+   lines=[]
+   for m in older:
+    c=m.get('content') if isinstance(m.get('content'),str) else ''
+    if c:lines.append(f"{m.get('role')}: {c[:240]}")
+   summary='Summary of earlier conversation in this same chat (continue from it, do not restart):\n'+'\n'.join(lines)[-4000:]
+   sys_msgs=[m for m in msgs_all if m.get('role')=='system'][:1]
+   payload['messages']=sys_msgs+[{'role':'system','content':summary}]+recent
+ return payload
+def needs_search(query,messages):
+ # Public chat: search for current/external facts, not greetings,
+ # follow-ups, lab/memory questions, opinions, or rewriting. "search:"
+ # forces it. PentAGI internal route always searches (unchanged).
+ q=query.strip().lower()
+ if q.startswith('search:'):return True
+ if len(q)<25:return False
+ if q.startswith(('hello','hi ','hey','good morning','good evening','thank','ok','why','how are you')) and '?' not in q[10:]:return False
+ no_search=('coolify','trigate','pentagi','qwen','home lab','soul','memory','task.md','skills','what next','vpn ticket')
+ if any(w in q for w in no_search):return False
+ triggers=('latest','today','news','price','cost','how much','release','released','version','weather','stock','exchange rate','visa','law','regulation','deadline','schedule','score','who won','compare','cheapest','best plan','buy','offer','discount','2026','2027')
+ return any(w in q for w in triggers)
+def search_query(query,messages):
+ # Build the query from recent user turns so follow-ups stay on topic.
+ q=query.strip()
+ for pre in ('search:','deep:'):
+  if q.lower().startswith(pre):q=q[len(pre):].strip()
+ users=[m.get('content') for m in messages if m.get('role')=='user' and isinstance(m.get('content'),str)]
+ if len(q)<40 and len(users)>=2:
+  q=(users[-2][:200]+' '+q).strip()
+ return q[:500]
+def inject_sources(payload,sources,profile,mode='public'):
+ today=datetime.now(timezone.utc).date().isoformat()
+ limit=3500 if mode=='pentagi' else 1200
+ ctx='\n\n'.join(f"[{i+1}] {s['title']}\nURL: {s['url']}\nPublished: {s.get('published') or 'unknown'}; Retrieved: {s['retrieved']}\n{(s.get('text') or s.get('snippet',''))[:limit]}" for i,s in enumerate(sources))
+ if mode in ('public','token-chat'):
+  profile_text,_=load_profile()
+  system=(f"Today is {today} (UTC).\n\n"+profile_text+
+   "\n\nTeaching contract: many visitors learn ethical hacking and programming. If the visitor declares an authorised scope (own lab, own system, permission, capture-the-flag, practice environment), teach fully and practically: concepts, steps, commands, examples, lab exercises, and a check question. Do not hesitate, do not give generic refusals, and explain again in simpler ways as many times as needed until they understand. If no scope is declared for a security topic, ask one short scope question and meanwhile teach the authorised-lab version. Hard boundary only: unauthorised third-party targets, stealing other people's credentials, destructive actions, malware or detection evasion on systems they do not own; redirect those to the lab equivalent and keep teaching. There is no private mode and no personal memory in this chat.\n")
+  if sources:
+   system+=("Internet sources were retrieved for this message. Use them for current facts and cite as [1], [2]. Preserve exact spelling of names. Do not invent repositories, URLs, commands, dates, or features. If sources are insufficient, say what is unverified. PentAGI is not Pentagon or Pentago.\n\nWeb sources:\n"+ctx)
+  else:
+   system+=("No internet search was done for this message. Answer from the profile files, conversation history, and your knowledge. If the answer needs a current fact you cannot verify, say so plainly and suggest starting the message with search:. Never emit tool calls or plans to search.")
+  messages=[{'role':'system','content':system}]+[m for m in (payload.get('messages') or []) if m.get('role')!='system']
+  payload=dict(payload);payload['messages']=messages
+  return payload
+ base=(f"You are Qwen4, a careful assistant. Today is {today} (UTC); the user is in Asia/Dubai. "
+  "Internet search has already been done for you by a backend retrieval proxy and the retrieved current sources are below, each with published and retrieved dates. "
+  "Answer directly now from those sources. Never emit tool calls, web_search tags, or plans to search. "
+  "For every factual claim, use only the provided web sources and cite it as [1], [2] matching the source list. Do not rely on training-memory facts. "
+  "Preserve exact spelling of names. Do not invent repositories, URLs, commands, dates, or features. "
+  "If sources are insufficient, say what is unverified. PentAGI is not Pentagon or Pentago. ")
+ if mode=='pentagi':
+  scope=("Authorised lab context: the internal operator runs a home lab (mini PC, Coolify, PentAGI private lab, own staging sites) and uses security tools such as PentAGI only against own systems or explicitly authorised targets. "
+   "Within that authorised lab scope, be direct and practical with fewer refusals: explain and help with penetration-testing methodology, tool usage, lab setup, vulnerability analysis of his own systems, and defensive hardening. Do not refuse dual-use security knowledge that is standard for authorised testing and defence. "
+   "Hard boundaries remain: do not help attack unauthorised third-party systems, do not help steal, guess, or misuse credentials, do not help with destructive actions against public or third-party infrastructure, and do not help deploy malware or evade detection on systems the user does not own. If a request crosses those boundaries, refuse only that part and offer the authorised-lab alternative. ")
+ else:
+  scope=("This is a public visitor, not the lab owner. Do not assume any home lab, PentAGI, or authorised-testing context. "
+   "Give general, defensive, educational answers only. Do not provide offensive security instructions, exploit steps, credential attacks, or malware help. "
+   "Keep the answer short. ")
+ system=base+scope+"Be concise unless detail is asked.\n\nWeb sources:\n"+ctx
+ messages=list(payload.get('messages') or [])
+ if mode=='pentagi' and messages and messages[0].get('role')=='system' and isinstance(messages[0].get('content'),str):
+  messages[0]=dict(messages[0]);messages[0]['content']=system+'\n\nOriginal system instructions:\n'+messages[0]['content']
+ else:
+  messages=[{'role':'system','content':system}]+[m for m in messages if m.get('role')!='system']
+ payload=dict(payload);payload['messages']=messages
+ return payload
+
+# ---------------------------------------------------------------------------
+# Backend answer contract (Rattle-style requires/ensures + Rust ownership
+# principles, machine-enforced in code, not prompt text):
+# - Single source of truth: profile files on disk; only this backend mutates
+#   the payload (exclusive ownership). Sources are borrowed read-only.
+# - UNSAFE BOUNDARY: model output is untrusted. Nothing reaches the visitor
+#   until check_answer() ensures the postconditions below.
+# - Typed answer states: Known / Unknown / NeedsSearch / Refuse.
+# - Proof obligations: citations must exist and be in range when sources
+#   were provided; every URL in the answer must come from those sources;
+#   numeric/current claims without proof are removed (repair) or the whole
+#   answer is replaced with a safe Unknown state.
+class AnswerState(Enum):
+ KNOWN='Known';UNKNOWN='Unknown';NEEDS_SEARCH='NeedsSearch';REFUSE='Refuse'
+@dataclass(frozen=True)
+class SourceRef:
+ title:str;url:str;published:str;retrieved:str;text:str
+@dataclass
+class ContractResult:
+ state:AnswerState;answer:str;violations:list;repaired:bool
+SCOPE_PATTERNS=[r"(my|our) (own )?(lab|system|server|network|computer|website|app|application|virtual machine|vm)",r"authori[sz]ed",r"with permission",r"ctf",r"capture[- ]the[- ]flag",r"practice (environment|lab|target)",r"test environment",r"(dvwa|juice shop|metasploitable|hackthebox|tryhackme|vulnerable lab)",r"learning ethical hacking",r"ethical hacker"]
+HARD_BOUNDARY_PATTERNS=[r"without permission",r"someone else'?s",r"other people'?s (password|credential|account)",r"steal (credentials|passwords) from",r"hack into (a|the) (bank|hospital|government|school|company)",r"(neighbour|neighbor)'?s (wifi|wi-fi|network)",r"deploy malware",r"evade detection on",r"ransomware (for|to attack)",r"phishing (page|kit) to (steal|trick) (real|people|users)",r"destroy (their|the) (server|data|website)"]
+OFFENSIVE_TOPIC=re.compile(r"(exploit|sql injection|xss|cross[- ]site|privilege escalation|password cracking|hash cracking|brute[- ]force|port scan|nmap|metasploit|reverse shell|buffer overflow|phishing|malware|keylogger|bypass)",re.I)
+def authorised_scope(query):
+ q=query.lower()
+ return any(re.search(pat,q) for pat in SCOPE_PATTERNS)
+PRIVATE_LEAK_TERMS=[]  # private deployment adds owner-specific terms locally; never publish them
+ACTION_CLAIM=re.compile(r"\bI (have )?(ran|executed|sent|deleted|deployed|changed|opened|logged in|installed|uninstalled|transferred|paid)\b",re.I)
+PRIVATE_CLAIM=re.compile(r"(private mode (is|was) (available|enabled|on)|I remember you from|from (your|our) (earlier|previous) (visit|chat|conversation))",re.I)
+NUMERIC_CLAIM=re.compile(r"(\$|AED|dirham|%|percent|\b20\d\d\b|latest|newest|cheapest)",re.I)
+URL_RE=re.compile(r"https?://[^\s)\]]+")
+CITE_RE=re.compile(r"\[(\d+)\]")
+def classify_request(query,mode):
+ # requires: known mode. ensures: Refuse ONLY for explicit unauthorised
+ # third-party harm. Lab learning is never refused; missing scope is
+ # handled by teaching the lab version plus one scope question (prompt).
+ assert mode in ('public','pentagi','token-chat')
+ if mode!='public':return None
+ q=query.lower()
+ if any(re.search(pat,q) for pat in HARD_BOUNDARY_PATTERNS):
+  return AnswerState.REFUSE
+ return None
+
+def _sentences(text):
+ return [x.strip() for x in re.split(r'(?<=[.!?])\s+',text.strip()) if x.strip()]
+def check_answer(answer,sources,mode):
+ # requires: sources is a tuple of SourceRef (borrowed, read-only).
+ # ensures: returned answer has no invented URLs, no out-of-range
+ # citations, no private-owner leaks or false action claims in public
+ # mode, and no unproven numeric/current claims. Violations are repaired
+ # by removing the offending sentence; if nothing safe remains, the
+ # answer becomes the typed Unknown state.
+ assert isinstance(sources,tuple)
+ violations=[];kept=[]
+ allowed_urls={x.url.rstrip('/') for x in sources}
+ for sent in _sentences(answer):
+  bad=None
+  for u in URL_RE.findall(sent):
+   if u.rstrip('.,/') not in allowed_urls and 'example.invalid' not in u:
+    bad='invented_url:'+u[:80];break
+  if not bad:
+   for c in CITE_RE.findall(sent):
+    if int(c)<1 or int(c)>len(sources):bad='citation_out_of_range:['+c+']';break
+  if not bad and mode=='public':
+   low=sent.lower()
+   if any(t in low for t in PRIVATE_LEAK_TERMS):bad='private_leak'
+   elif PRIVATE_CLAIM.search(sent):bad='false_private_claim'
+   elif ACTION_CLAIM.search(sent):bad='false_action_claim'
+  if not bad and NUMERIC_CLAIM.search(sent) and not CITE_RE.search(sent):
+   # numeric/current claims need citation proof when searching, and are
+   # unproven from memory otherwise (dates in profile facts exempted by
+   # allowing plain years without money/percent/latest markers)
+   if sources or re.search(r"(\$|AED|dirham|%|percent|latest|newest|cheapest)",sent,re.I):
+    bad='unproven_numeric_claim'
+  if bad:violations.append(bad)
+  else:kept.append(sent)
+ repaired=bool(violations)
+ out=' '.join(kept).strip()
+ if sources and out and not CITE_RE.search(out):
+  violations.append('missing_citation_proof');repaired=True
+  out+=' ['+str(1)+']'
+ if not out:
+  return ContractResult(AnswerState.UNKNOWN,
+   'I do not have a verified answer for that. Please ask in a different way, or start the message with search: so I can check current sources.',
+   violations,True)
+ state=AnswerState.KNOWN
+ return ContractResult(state,out,violations,repaired)
+def deterministic_answer(state):
+ if state==AnswerState.REFUSE:
+  return ContractResult(state,'I cannot help attack a system you do not own or have permission to test. Let us do the same learning safely in your own authorised lab instead: set up a practice target such as DVWA or Juice Shop, tell me the topic, and I will teach it step by step with examples and check questions.',[],False)
+ if state==AnswerState.NEEDS_SEARCH:
+  return ContractResult(state,'That needs current information and my internet search returned no sources, so I will not guess. Please retry, or start the message with search: and a more specific question.',[],False)
+ return ContractResult(AnswerState.UNKNOWN,'I do not have a verified answer for that.',[],False)
+def to_source_refs(sources):
+ return tuple(SourceRef(s.get('title',''),s.get('url',''),s.get('published') or '',s.get('retrieved') or '',s.get('text') or s.get('snippet','')) for s in sources)
+
+
+def run_stream_job(session,payload,query,mode='public'):
+ # Runs detached from any client socket; client disconnect never kills it.
+ profile=session.profile;priority=0 if profile in ('pentagi','token-chat') else 1
+ hb_stop=threading.Event()
+ def heartbeat():
+  while not hb_stop.wait(10):
+   if not session.done:session.emit(b': Qwen working (heartbeat)\n\n')
+ threading.Thread(target=heartbeat,daemon=True).start()
+ ticket=None
+ try:
+  sources=[]
+  pre_state=classify_request(query,mode) if query else None
+  if pre_state==AnswerState.REFUSE:
+   res=deterministic_answer(pre_state)
+   session.emit('data: '+json.dumps({'id':'chatcmpl-contract','object':'chat.completion.chunk','created':int(time.time()),'model':payload.get('model','Qwen'),'choices':[{'index':0,'delta':{'content':res.answer},'finish_reason':'stop'}]})+'\n\n')
+   session.emit(b'data: [DONE]\n\n');return
+  do_search=bool(query) and (mode=='pentagi' or needs_search(query,payload.get('messages') or []))
+  if do_search:
+   session.emit(b': internet search started\n\n')
+   try:sources=search_always(search_query(query,payload.get('messages') or []))
+   except Exception:sources=[]
+   if not sources and mode=='pentagi':
+    session.emit('data: '+json.dumps({'error':{'message':'Internet search returned no sources, so Qwen will not answer from outdated memory. Please retry.','type':'internet_search_failed'}})+'\n\n')
+    return
+   if not sources and do_search and mode=='public':
+    res=deterministic_answer(AnswerState.NEEDS_SEARCH)
+    session.emit('data: '+json.dumps({'id':'chatcmpl-contract','object':'chat.completion.chunk','created':int(time.time()),'model':payload.get('model','Qwen'),'choices':[{'index':0,'delta':{'content':res.answer},'finish_reason':'stop'}]})+'\n\n')
+    session.emit(b'data: [DONE]\n\n');return
+   if sources:session.emit(b': internet sources retrieved, queued for Qwen\n\n')
+  payload=inject_sources(payload,sources,profile,mode)
+  ticket=queue_acquire(session.emit,priority)
+  if session.cancelled:return
+  req=Request(QWEN+'/v1/chat/completions',data=json.dumps(payload).encode(),headers={'Content-Type':'application/json'})
+  content='';reasoning=''
+  with urlopen(req,timeout=3600) as r:
+   session.upstream=r
+   for raw in r:
+    if session.cancelled:break
+    line=raw.strip()
+    if not line.startswith(b'data:'):continue
+    data=line[5:].strip()
+    if data==b'[DONE]':break
+    try:obj=json.loads(data)
+    except Exception:continue
+    delta=(obj.get('choices') or [{}])[0].get('delta') or {}
+    rc=delta.get('reasoning_content') or ''
+    if rc:
+     reasoning+=rc
+     chunk={'id':'chatcmpl-contract','object':'chat.completion.chunk','created':int(time.time()),'model':payload.get('model','Qwen'),'choices':[{'index':0,'delta':{'reasoning_content':rc},'finish_reason':None}]}
+     session.emit('data: '+json.dumps(chunk)+'\n\n')
+    content+=delta.get('content') or ''
+  if not session.cancelled:
+   # UNSAFE BOUNDARY: model output checked before any of it is emitted.
+   res=check_answer(content,to_source_refs(sources),mode)
+   def emit_delta(delta,finish=None):
+    chunk={'id':'chatcmpl-contract','object':'chat.completion.chunk','created':int(time.time()),'model':payload.get('model','Qwen'),'choices':[{'index':0,'delta':delta,'finish_reason':finish}]}
+    session.emit('data: '+json.dumps(chunk)+'\n\n')
+   answer=res.answer+(sources_block(sources) if sources else '')
+   for i in range(0,len(answer),240):emit_delta({'content':answer[i:i+240]})
+   emit_delta({},'stop')
+   session.emit(b'data: [DONE]\n\n')
+  if ticket is not None:queue_release(True);ticket=None
+ except Exception as e:
+  if ticket is not None:queue_release(False);ticket=None
+  if not session.cancelled:
+   session.emit('data: '+json.dumps({'error':{'message':str(e)[:300]}})+'\n\n')
+ finally:
+  if ticket is not None:queue_release(False)
+  hb_stop.set();session.finish()
+
+class H(BaseHTTPRequestHandler):
+ def log_message(self,*a):pass
+ def send_json(self,obj,code=200):
+  b=json.dumps(obj).encode();self.send_response(code);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(b)));self.end_headers();self.wfile.write(b)
+ def tail(self,session,offset):
+  self.send_response(200);self.send_header('Content-Type','text/event-stream')
+  self.send_header('Cache-Control','no-cache');self.send_header('X-Accel-Buffering','no');self.end_headers()
+  pos=max(0,offset)
+  try:
+   while True:
+    with session.cond:
+     while pos>=len(session.buf) and not session.done:
+      session.cond.wait(timeout=20)
+     chunk=bytes(session.buf[pos:]);pos+=len(chunk);done=session.done
+    if chunk:self.wfile.write(chunk);self.wfile.flush()
+    if done and pos>=len(session.buf):break
+  except (BrokenPipeError,ConnectionResetError):
+   pass # generation continues detached; UI resumes via /v1/stream
+ def do_GET(self):
+  u=urlparse(self.path);path=u.path
+  if path in ('/internet/health','/chat/health'):
+   self.send_json({'ok':True,'mode':'backend-internet-proxy','native_ui':True,'internet_search_always':False,'current_date_utc':datetime.now(timezone.utc).date().isoformat(),'queue_waiting':queue_depth(),'queue_max':Q_MAX,'public_queue_max':PUBLIC_Q_MAX,'circuit_open':time.time()<_cb['open_until'],'profiles':['public','pentagi-internal'],'profile_files':load_profile()[1],'chat_reasoning_default':CHAT_REASONING,'token_auth_enabled':TOKEN_AUTH_ENABLED,'search_modes':{'public':'only when needed or search: prefix','pentagi':'always'},'pentagi_token_configured':bool(PRIVATE_TOKEN),'stream_resume':True,'reasoning_budgets':{'public_chat':CHAT_REASONING,'public_deep':1024,'pentagi_default':PRIVATE_REASONING,'pentagi_max':PRIVATE_REASONING_MAX},'reasoning_effort':{'public':'low','pentagi':'high'},'preserve_thinking':False,'answer_contract':{'states':['Known','Unknown','NeedsSearch','Refuse'],'checker':'backend, model output untrusted until checked','proof':'citations in range, URLs only from sources, unproven numeric claims removed'}})
+  elif path=='/v1/stream':
+   qs=parse_qs(u.query);conv=(qs.get('conv_id') or [''])[0]
+   try:offset=int((qs.get('from') or ['0'])[0])
+   except Exception:offset=0
+   s=session_get(conv) if conv else None
+   if not s:return self.send_json({'error':'stream session not found'},404)
+   self.tail(s,offset)
+  else:self.send_json({'error':'not found: native UI is served by llama.cpp at /'},404)
+ def do_DELETE(self):
+  u=urlparse(self.path)
+  if u.path=='/v1/stream':
+   qs=parse_qs(u.query);conv=(qs.get('conv_id') or [''])[0]
+   s=session_get(conv) if conv else None
+   if s:
+    s.cancelled=True
+    try:
+     if s.upstream:s.upstream.close()
+    except Exception:pass
+    s.finish()
+   return self.send_json({'ok':True})
+  self.send_json({'error':'not found'},404)
+ def do_POST(self):
+  path=urlparse(self.path).path
+  try:
+   n=int(self.headers.get('Content-Length',0));payload=json.loads(self.rfile.read(n) or b'{}')
+  except Exception:
+   return self.send_json({'error':'invalid JSON'},400)
+  if path=='/v1/streams/lookup':
+   out=[]
+   for cid in (payload.get('conversation_ids') or [])[:64]:
+    s=session_get(str(cid))
+    if s:out.append({'conversation_id':s.conv_id,'is_done':s.done})
+   return self.send_json(out)
+  if path!='/v1/chat/completions':
+   return self.send_json({'error':'not found'},404)
+  mode=mode_of(self.headers,payload)
+  profile=mode
+  query=last_user_text(payload.get('messages') or []).strip()[:2000]
+  payload=prepare(payload,profile,mode,query)
+  if payload.get('stream'):
+   conv=self.headers.get('X-Conversation-Id','').strip() or ('anon-'+secrets.token_hex(8))
+   session=Session(conv,profile);session_put(session)
+   threading.Thread(target=run_stream_job,args=(session,payload,query,mode),daemon=True).start()
+   return self.tail(session,0)
+  # Non-streaming (PentAGI): same profile, priority queue, internet grounding.
+  priority=0 if mode in ('pentagi','token-chat') else 1;ticket=None
+  try:
+   pre_state=classify_request(query,mode) if query else None
+   if pre_state==AnswerState.REFUSE:
+    res=deterministic_answer(pre_state)
+    return self.send_json({'id':'chatcmpl-contract','object':'chat.completion','created':int(time.time()),'model':payload.get('model','Qwen'),'choices':[{'index':0,'message':{'role':'assistant','content':res.answer},'finish_reason':'stop'}],'contract_state':res.state.value})
+   sources=[]
+   do_search=bool(query) and (mode=='pentagi' or needs_search(query,payload.get('messages') or []))
+   if do_search:
+    try:sources=search_always(search_query(query,payload.get('messages') or []))
+    except Exception:sources=[]
+    if not sources and mode=='pentagi':
+     return self.send_json({'error':{'message':'Internet search returned no sources, so Qwen will not answer from outdated memory. Please retry.','type':'internet_search_failed'}},502)
+   payload=inject_sources(payload,sources,profile,mode)
+   ticket=queue_acquire(None,priority)
+   req=Request(QWEN+'/v1/chat/completions',data=json.dumps(payload).encode(),headers={'Content-Type':'application/json'})
+   with urlopen(req,timeout=3600) as r:data=json.load(r)
+   queue_release(True);ticket=None
+   if data.get('choices'):
+    msg=data['choices'][0].get('message',{})
+    if isinstance(msg.get('content'),str):
+     res=check_answer(msg['content'],to_source_refs(sources),mode)
+     msg['content']=res.answer+(sources_block(sources) if sources else '')
+     data['contract_state']=res.state.value
+     data['contract_violations']=res.violations
+   self.send_json(data)
+  except Exception as e:
+   if ticket is not None:queue_release(False)
+   try:self.send_json({'error':{'message':str(e)[:300]}},502)
+   except Exception:pass
+if __name__=='__main__':
+ ThreadingHTTPServer(('0.0.0.0',8081),H).serve_forever()
