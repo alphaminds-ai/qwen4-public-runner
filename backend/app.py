@@ -929,6 +929,23 @@ def pentagi_fast(payload):
  if payload.get('tools'):return True
  v=payload.get('max_tokens') or payload.get('max_completion_tokens')
  return isinstance(v,(int,float)) and 0<v<=2048
+def set_thinking(payload,effort):
+ # Template rejects conflicting pair (enable_thinking=true with
+ # reasoning_effort=off -> HTTP 500, measured 2026-12-22). Always set
+ # both together, never reasoning_effort alone.
+ kw=dict(payload.get('chat_template_kwargs') or {})
+ kw['reasoning_effort']=effort;kw['enable_thinking']=(effort!='off');kw['preserve_thinking']=False
+ payload['chat_template_kwargs']=kw
+ return payload
+def empty_retry_payload(payload):
+ # Empty reply retry: thinking fully off so whole budget goes to the
+ # actual answer/tool call instead of PentAGI empty-response recursion.
+ up=dict(payload)
+ up['thinking_budget_tokens']=0;up['reasoning_budget_tokens']=0
+ set_thinking(up,'off')
+ up['max_tokens']=max(int(up.get('max_tokens') or 0),1024)
+ up['messages']=list(up.get('messages') or [])+[{'role':'user','content':'Your previous reply was empty. Reply now with either one tool call using the available tools, or a direct text answer. Do not reply empty.'}]
+ return up
 def sources_block(sources):
  today=datetime.now(timezone.utc).date().isoformat()
  lines=[f"\n\nSources (internet retrieved {today}):"]
@@ -984,9 +1001,7 @@ def prepare(payload,profile,mode='public',query=''):
    budget=min(budget,16);cap=budget+192  # greeting: short think, short answer
  payload['thinking_budget_tokens']=budget
  payload['reasoning_budget_tokens']=budget
- kw=dict(payload.get('chat_template_kwargs') or {})
- kw['reasoning_effort']=effort;kw['preserve_thinking']=False
- payload['chat_template_kwargs']=kw
+ set_thinking(payload,effort)
  for k in ('max_tokens','max_completion_tokens','n_predict'):
   v=payload.get(k)
   if mode in ('pentagi','token-chat'):
@@ -1656,15 +1671,9 @@ class H(BaseHTTPRequestHandler):
    for attempt in range(2):
     up=dict(payload)
     if attempt:
-     # Empty reply (no content, no valid tool call): retry once with
-     # thinking off so the whole budget goes to the actual answer/tool
-     # call, instead of handing PentAGI an empty response to retry
-     # three times into reflector recursion.
-     up['thinking_budget_tokens']=0;up['reasoning_budget_tokens']=0
-     kw=dict(up.get('chat_template_kwargs') or {});kw['reasoning_effort']='off';kw['preserve_thinking']=False
-     up['chat_template_kwargs']=kw
-     up['max_tokens']=max(int(up.get('max_tokens') or 0),1024)
-     up['messages']=list(up.get('messages') or [])+[{'role':'user','content':'Your previous reply was empty. Reply now with either one tool call using the available tools, or a direct text answer. Do not reply empty.'}]
+     # Empty reply: retry once thinking fully off (both template
+     # settings together, see set_thinking / empty_retry_payload).
+     up=empty_retry_payload(payload)
     _t0=time.time()
     req=Request(QWEN+'/v1/chat/completions',data=json.dumps(up).encode(),headers={'Content-Type':'application/json'})
     with urlopen(req,timeout=3600) as r:raw=json.load(r)
