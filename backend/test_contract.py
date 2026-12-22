@@ -367,5 +367,20 @@ _d,_i=m.normalize_agent_response({'choices':[{'message':{'role':'assistant','con
 check('pentagi cache usage captured for log', _i.get('prompt_tokens')==5900 and _i.get('cached_tokens')==4200 and _i.get('completion_tokens')==120)
 print('pentagi code-tool speed checks done')
 
+# --- thinking-off retry pair fix 2026-12-22 ---
+# Template 500s on reasoning_effort=off with enable_thinking=true;
+# retry must set both, prepare must normalise client conflicts.
+_rp=m.empty_retry_payload({'messages':[{'role':'user','content':'check'}],'max_tokens':256,'chat_template_kwargs':{'reasoning_effort':'low','enable_thinking':True,'preserve_thinking':True}})
+_rkw=_rp['chat_template_kwargs']
+check('retry thinking off pair', _rkw.get('reasoning_effort')=='off' and _rkw.get('enable_thinking') is False and _rkw.get('preserve_thinking') is False)
+check('retry budgets zero + floor', _rp['thinking_budget_tokens']==0 and _rp['reasoning_budget_tokens']==0 and _rp['max_tokens']>=1024)
+check('retry nudge appended', 'previous reply was empty' in _rp['messages'][-1]['content'] and len(_rp['messages'])==2)
+_pp=m.prepare({'messages':[{'role':'user','content':'check'}],'chat_template_kwargs':{'reasoning_effort':'off','enable_thinking':False}},'pentagi','pentagi','check')
+_pkw=_pp['chat_template_kwargs']
+check('prepare thinking pair consistent', (_pkw.get('reasoning_effort')=='off') == (_pkw.get('enable_thinking') is False))
+_src=open(m.__file__).read()
+check('no reasoning_effort set alone', _src.count("kw['reasoning_effort']")==1 and 'empty_retry_payload(payload)' in _src)
+print('thinking-off retry checks done')
+
 print('FAILURES', fails)
 sys.exit(1 if fails else 0)
