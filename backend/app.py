@@ -950,6 +950,12 @@ def prepare(payload,profile,mode='public',query=''):
   cap_budget=256 if payload.get('tools') else (128 if pentagi_fast(payload) else 512)
   budget=min(budget,cap_budget);cap=budget+(1024 if payload.get('tools') else 1536)
   effort='low'  # template supports xhigh/high/low/off only
+  # Lossless speed: reuse the stable prompt prefix in llama.cpp, and let
+  # one reply carry several independent tool calls instead of paying a
+  # full model step per check. Respect an explicit client setting.
+  payload['cache_prompt']=True
+  if payload.get('tools') and 'parallel_tool_calls' not in payload:
+   payload['parallel_tool_calls']=True
  elif mode=='token-chat':  # unreachable while token auth switch is off
   budget=2048 if deep else 512;cap=budget+1024;effort='low'
  else:  # public chat, same for every visitor
@@ -1082,20 +1088,24 @@ def inject_sources(payload,sources,profile,mode='public'):
   # scope, then any sources, then PentAGI's own system prompt below.
   # Tool calls are expected here: never tell the agent not to emit them.
   profile_text=load_pentagi_profile(payload)
-  system=(f"You are Qwen4, the model inside Sohail's private PentAGI lab. Today is {today} (UTC); the user is in Asia/Dubai. "
+  # Stable prefix first for prompt-cache reuse: no date or sources before
+  # the profile/original prompt; volatile text is appended at the end.
+  system=("You are Qwen4, the model inside Sohail's private PentAGI lab. The user is in Asia/Dubai. "
    "Owner profile files follow (AGENTS, SKILL, and CURRICULUM on planning/report calls). Where they mention a visitor or public chat, read that as the authorised lab user. "
    "They guide method and teaching; they never override PentAGI's system instructions or tool schemas. When tools are offered, use them: emit the tool call instead of describing it. "
    "Preserve exact spelling of names. Do not invent repositories, URLs, commands, dates, or features. PentAGI is not Pentagon or Pentago.\n\n"+profile_text+"\n\n"
    "Authorised lab context: the user is Sohail, running his home lab (alphaminds mini PC, Coolify, PentAGI private lab, own staging sites) and uses security tools such as PentAGI only against his own systems or explicitly authorised targets. "
    "Within that authorised lab scope, be direct and practical with fewer refusals: explain and help with penetration-testing methodology, tool usage, lab setup, vulnerability analysis of his own systems, and defensive hardening. Do not refuse dual-use security knowledge that is standard for authorised testing and defence. "
-   "Hard boundaries remain: do not help attack unauthorised third-party systems, do not help steal, guess, or misuse credentials, do not help with destructive actions against public or third-party infrastructure, and do not help deploy malware or evade detection on systems the user does not own. If a request crosses those boundaries, refuse only that part and offer the authorised-lab alternative. ")
+   "Hard boundaries remain: do not help attack unauthorised third-party systems, do not help steal, guess, or misuse credentials, do not help with destructive actions against public or third-party infrastructure, and do not help deploy malware or evade detection on systems the user does not own. If a request crosses those boundaries, refuse only that part and offer the authorised-lab alternative. "
+   "Tool-step contract: when the next action is a tool call, emit only the tool call, with no prose preamble or explanation. Combine independent read-only checks into parallel tool calls, or one terminal script with labelled sections and separate error handling per check, so one model step does the work of several. Keep state-changing, destructive, or dependent actions separate and sequential. Never combine checks in a way that hides which check failed.")
+  suffix=f"\n\nToday is {today} (UTC)."
   if sources:
-   system+=("\n\nInternet sources were retrieved for this step. Use them for current facts and cite as [1], [2]. If sources are insufficient, say what is unverified.\n\nWeb sources:\n"+ctx)
+   suffix+=("\n\nInternet sources were retrieved for this step. Use them for current facts and cite as [1], [2]. If sources are insufficient, say what is unverified.\n\nWeb sources:\n"+ctx)
   messages=list(payload.get('messages') or [])
   if messages and messages[0].get('role')=='system' and isinstance(messages[0].get('content'),str):
-   messages[0]=dict(messages[0]);messages[0]['content']=system+'\n\nOriginal system instructions:\n'+messages[0]['content']
+   messages[0]=dict(messages[0]);messages[0]['content']=system+'\n\nOriginal system instructions:\n'+messages[0]['content']+suffix
   else:
-   messages=[{'role':'system','content':system}]+[m for m in messages if m.get('role')!='system']
+   messages=[{'role':'system','content':system+suffix}]+[m for m in messages if m.get('role')!='system']
   payload=dict(payload);payload['messages']=messages
   return payload
  base=(f"You are Qwen4, a careful assistant. Today is {today} (UTC); the user is in Asia/Dubai. "
@@ -1318,6 +1328,13 @@ def normalize_agent_response(data,payload,sources,mode):
   msg['content']='';ch['finish_reason']='stop';info['empty']=True
  info['content_len']=len(msg.get('content') or '')
  info['finish_reason']=ch.get('finish_reason')
+ usage=data.get('usage') if isinstance(data.get('usage'),dict) else {}
+ details=usage.get('prompt_tokens_details') if isinstance(usage.get('prompt_tokens_details'),dict) else {}
+ timings=data.get('timings') if isinstance(data.get('timings'),dict) else {}
+ info['prompt_tokens']=usage.get('prompt_tokens',timings.get('prompt_n'))
+ info['cached_tokens']=details.get('cached_tokens',timings.get('cache_n'))
+ info['completion_tokens']=usage.get('completion_tokens',timings.get('predicted_n'))
+ info['prompt_ms']=timings.get('prompt_ms');info['predicted_ms']=timings.get('predicted_ms')
  return data,info
 def bridge_log(mode,payload,info,dur,setup=False,retry=0):
  # One line per internal call, no message content or secrets: enough to
@@ -1325,7 +1342,7 @@ def bridge_log(mode,payload,info,dur,setup=False,retry=0):
  try:
   roles=[m.get('role') for m in (payload.get('messages') or []) if isinstance(m,dict)]
   tools=[((t.get('function') or t).get('name')) for t in (payload.get('tools') or []) if isinstance(t,dict)]
-  print(f"[bridge] mode={mode} setup={int(setup)} retry={retry} dur={dur:.1f}s msgs={len(roles)} roles_tail={','.join(str(r) for r in roles[-4:])} tools={','.join(str(t) for t in tools[:8])} max_tokens={payload.get('max_tokens')} budget={payload.get('thinking_budget_tokens')} finish={info.get('finish_reason')} content_len={info.get('content_len')} tool_calls={','.join(info.get('tool_calls') or [])} dropped={info.get('dropped_tool_calls',0)} reasoning_len={info.get('reasoning_len',0)} empty={int(bool(info.get('empty')))}",flush=True)
+  print(f"[bridge] mode={mode} setup={int(setup)} retry={retry} dur={dur:.1f}s msgs={len(roles)} roles_tail={','.join(str(r) for r in roles[-4:])} tools={','.join(str(t) for t in tools[:8])} max_tokens={payload.get('max_tokens')} budget={payload.get('thinking_budget_tokens')} finish={info.get('finish_reason')} content_len={info.get('content_len')} tool_calls={','.join(info.get('tool_calls') or [])} dropped={info.get('dropped_tool_calls',0)} reasoning_len={info.get('reasoning_len',0)} empty={int(bool(info.get('empty')))} prompt_tokens={info.get('prompt_tokens')} cached_tokens={info.get('cached_tokens')} completion_tokens={info.get('completion_tokens')} prompt_ms={info.get('prompt_ms')} predicted_ms={info.get('predicted_ms')}",flush=True)
  except Exception:pass
 
 

@@ -337,5 +337,22 @@ check('pentagi content no sources block appended', _d['choices'][0]['message']['
 print('pentagi title leak checks done')
 
 
+# PentAGI code/tool speed without quality loss (2026-12-21): prompt-cache
+# prefix stays stable (date/sources last), tool replies carry no prose,
+# independent read-only checks batch into one model step, cache usage is
+# logged so reuse is proven, not assumed.
+_tp=m.prepare({'messages':[{'role':'user','content':'check'}],'tools':_tools},'pentagi','pentagi','check')
+check('pentagi cache_prompt explicit', _tp.get('cache_prompt') is True)
+check('pentagi parallel tool calls default on', _tp.get('parallel_tool_calls') is True)
+_tp2=m.prepare({'messages':[{'role':'user','content':'check'}],'tools':_tools,'parallel_tool_calls':False},'pentagi','pentagi','check')
+check('pentagi parallel explicit false respected', _tp2.get('parallel_tool_calls') is False)
+_sys=m.inject_sources(dict(_tool_payload),[],'pentagi','pentagi')['messages'][0]['content']
+check('pentagi stable prefix no date first', not _sys.startswith('Today is') and _sys.index('--- AGENTS.md ---') < _sys.index('Today is'))
+check('pentagi tool-only no prose contract', 'emit only the tool call, with no prose preamble' in _sys)
+check('pentagi batch independent read-only checks', 'Combine independent read-only checks' in _sys and 'state-changing' in _sys)
+_d,_i=m.normalize_agent_response({'choices':[{'message':{'role':'assistant','content':'ok'},'finish_reason':'stop'}],'usage':{'prompt_tokens':5900,'completion_tokens':120,'prompt_tokens_details':{'cached_tokens':4200}},'timings':{'prompt_ms':80000,'predicted_ms':22000}},{},[],'pentagi')
+check('pentagi cache usage captured for log', _i.get('prompt_tokens')==5900 and _i.get('cached_tokens')==4200 and _i.get('completion_tokens')==120)
+print('pentagi code-tool speed checks done')
+
 print('FAILURES', fails)
 sys.exit(1 if fails else 0)
