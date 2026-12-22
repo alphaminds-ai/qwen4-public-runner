@@ -204,9 +204,9 @@ check('pentagi search-failure falls back to profile', 'pent' in open(m.__file__)
 _pl=m.prepare({'messages':[{'role':'user','content':'hi'}],'max_tokens':100},'pentagi','pentagi','hi')
 # 8192 thinking per PentAGI step timed out setup and clogged the queue
 # (2026-12-21); per-call thinking is capped, answer room stays.
-check('pentagi prepare caps thinking per call', _pl['thinking_budget_tokens']<=256 and _pl['max_tokens']>=1024)
+check('pentagi prepare caps thinking per call', _pl['thinking_budget_tokens']<=256 and _pl['max_tokens']>=768)
 _pl=m.prepare({'messages':[{'role':'user','content':'hi'}]},'pentagi','pentagi','hi')
-check('pentagi prepare answer room', _pl['thinking_budget_tokens']<=1024 and _pl['max_tokens']>=2048)
+check('pentagi prepare answer room', _pl['thinking_budget_tokens']<=1024 and _pl['max_tokens']>=1280)
 # PentAGI setup micro-calls answer instantly, never via search/deep thinking
 _sa=m.pentagi_setup_answer({'messages':[{'role':'user','content':'You are a precise Docker Image Selector. default to `vxcontrol/kali-linux` <input>check site</input> Docker image:'}]})
 check('pentagi setup image instant', _sa['choices'][0]['message']['content']=='vxcontrol/kali-linux')
@@ -272,6 +272,17 @@ _tp=m.prepare({'messages':[{'role':'user','content':'check'}],'tools':[{'type':'
 check('perf: pentagi tool budget capped 256', _tp['thinking_budget_tokens']<=256)
 check('perf: parallel search fetch', 'ThreadPoolExecutor' in open(m.__file__).read())
 print('perf checks done')
+# --- adaptive speed 2026-12-22 (reasoning/context reduction) ---
+_sp=m.prepare({'messages':[{'role':'user','content':'what does HTTP 403 mean?'}]},'public','public','what does HTTP 403 mean?')
+check('speed: simple question 32 thinking', _sp['thinking_budget_tokens']<=32 and _sp['max_tokens']<=352)
+_cp=m.prepare({'messages':[{'role':'user','content':'teach me SQL injection in my DVWA lab step by step'}]},'public','public','teach me SQL injection in my DVWA lab step by step')
+check('speed: teaching keeps full budget', _cp['thinking_budget_tokens']>=128)
+_dp=m.prepare({'messages':[{'role':'user','content':'deep: analyse this'}]},'public','public','deep: analyse this')
+check('speed: deep capped 512', _dp['thinking_budget_tokens']<=512)
+check('speed: pentagi tool budget capped 128', _tp['thinking_budget_tokens']<=128)
+_hist=[{'role':'user' if i%2==0 else 'assistant','content':f'message {i} '+'x'*300} for i in range(20)]
+_hp=m.prepare({'messages':_hist},'public','public','follow up')
+check('speed: public context lean recent+summary', len(_hp['messages'])<=10 and sum(len(str(x.get('content',''))) for x in _hp['messages'])<6000)
 
 # --- PentAGI stream empty-response fix 2026-12-21 21:05 ---
 _d,_i=m.normalize_agent_response({'choices':[{'message':{'role':'assistant','content':'<tool_call>{"name":"terminal","arguments":{"input":"curl -I https://techxchange.dev/"}}</tool_call>'},'finish_reason':'stop'}]},{'tools':_tools},[],'pentagi')
