@@ -971,7 +971,7 @@ def prepare(payload,profile,mode='public',query=''):
   # complex / security keeps the full policy budget, deep: caps at 512.
   # Measured baseline: simple/code prompts burned 110-334 completion
   # tokens for short answers at ~5 tok/s decode.
-  _complex=any(k in _q for k in ('teach','explain','why','how does','compare','plan','debug','pentagi','dvwa','sql injection','security','lab','step by step','design','analyse','analyze'))
+  _complex=bool(re.search(r'\b(teach|explain|why|compare|plan|debug|pentagi|dvwa|security|lab|design|analyse|analyze)\b|how does|sql injection|step by step',_q))
   if deep:
    budget=min(budget,512);cap=budget+768
   elif _complex:

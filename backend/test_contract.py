@@ -277,6 +277,8 @@ _sp=m.prepare({'messages':[{'role':'user','content':'what does HTTP 403 mean?'}]
 check('speed: simple question 32 thinking', _sp['thinking_budget_tokens']<=32 and _sp['max_tokens']<=352)
 _cp=m.prepare({'messages':[{'role':'user','content':'teach me SQL injection in my DVWA lab step by step'}]},'public','public','teach me SQL injection in my DVWA lab step by step')
 check('speed: teaching keeps full budget', _cp['thinking_budget_tokens']>=128)
+_ep=m.prepare({'messages':[{'role':'user','content':'brief explanation only'}]},'public','public','brief explanation only')
+check('speed: explanation is not planning', _ep['thinking_budget_tokens']<=32)
 _dp=m.prepare({'messages':[{'role':'user','content':'deep: analyse this'}]},'public','public','deep: analyse this')
 check('speed: deep capped 512', _dp['thinking_budget_tokens']<=512)
 check('speed: pentagi tool budget capped 128', _tp['thinking_budget_tokens']<=128)
